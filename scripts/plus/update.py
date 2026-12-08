@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 UPSTREAM = "https://github.com/pingdotgg/t3code.git"
@@ -186,6 +187,8 @@ def stage(stock, repo, target, tag, source_commit, upstream_commit):
         raise ValueError("Plus H2 keepalive proxy missing from backend")
     if not any(b"agentSessions.importSelected" in p.read_bytes() for p in server_chunks):
         raise ValueError("Plus incremental session sync missing from backend")
+    if not any(b"skippedNativeSessionIds" in p.read_bytes() for p in server_chunks):
+        raise ValueError("Plus incremental skip classification missing from backend")
     if not any("Antigravity 自动续跑上限".encode() in p.read_bytes()
                for p in (server / "client/assets").glob("*.js")):
         raise ValueError("Plus retry setting missing from the settings UI")
@@ -237,10 +240,46 @@ def apply_update(app, pending, state):
     print(f"Installed {metadata(app)['tag']} with Plus enhancements", flush=True)
 
 
+def github_token():
+    for key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        token = os.environ.get(key, "").strip()
+        if token:
+            return token
+    for candidate in (shutil.which("gh"), "/opt/homebrew/bin/gh", "/usr/local/bin/gh"):
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        try:
+            token = subprocess.check_output(
+                [candidate, "auth", "token"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if token:
+            return token
+    return None
+
+
 def latest_release():
-    request = urllib.request.Request(RELEASE_API, headers={"User-Agent": "T3-Code-Plus-Updater"})
-    with urllib.request.urlopen(request, timeout=25) as response:
-        release = json.load(response)
+    base_headers = {
+        "User-Agent": "T3-Code-Plus-Updater",
+        "Accept": "application/vnd.github+json",
+    }
+    token = github_token()
+    headers = {**base_headers, "Authorization": f"Bearer {token}"} if token else base_headers
+    request = urllib.request.Request(RELEASE_API, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            release = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401 and token:
+            anonymous = urllib.request.Request(RELEASE_API, headers=base_headers)
+            with urllib.request.urlopen(anonymous, timeout=25) as response:
+                release = json.load(response)
+        else:
+            raise
     tag = release["tag_name"]
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release["prerelease"]:
         raise ValueError("Expected a stable upstream release")
@@ -277,7 +316,8 @@ def update(repo, app, state):
             "apps/server/src/serverSettings.test.ts", "packages/contracts/src/settings.test.ts",
             "packages/client-runtime/src/state/contextWindow.test.ts",
             "apps/server/src/provider/antigravityCloudCodeProxy.test.ts",
-            "apps/server/src/provider/antigravityAuthSupport.test.ts", cwd=checkout)
+            "apps/server/src/provider/antigravityAuthSupport.test.ts",
+            "apps/server/src/project/AgentSessionImporter.test.ts", cwd=checkout)
         build_env = {**os.environ, "APP_VERSION": tag[1:]}
         run("pnpm", "exec", "vp", "run", "--filter", "t3", "build", cwd=checkout, env=build_env)
         desktop = checkout / "apps/desktop"

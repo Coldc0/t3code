@@ -169,26 +169,31 @@ const make = Effect.gen(function* () {
           "providerThreads",
           "turnItems",
         ]);
-        // 使用同一条原生会话绑定，切换项目或仍有执行中的回合时先等下一轮。
+        // 目标线程仍在执行回合时保留重试，其余归属或生命周期冲突直接按当前版本跳过。
         if (
-          current.thread.projectId !== projectId ||
-          current.thread.deletedAt !== null ||
-          current.thread.archivedAt !== null ||
-          native.omittedMessageCount > 0 ||
           current.runs.some(
             ({ status }) =>
               status === "queued" ||
               status === "preparing" ||
               status === "starting" ||
               status === "running",
-          ) ||
+          )
+        ) {
+          return "retry" as const;
+        }
+        if (
+          current.thread.projectId !== projectId ||
+          current.thread.deletedAt !== null ||
+          current.thread.archivedAt !== null ||
+          native.omittedMessageCount > 0 ||
           !current.providerThreads.some(
             ({ driver, nativeThreadRef }) =>
               (driver === "codex" || driver === "antigravity") &&
               nativeThreadRef?.nativeId === native.providerSessionId,
           )
-        )
-          return false;
+        ) {
+          return "skipped" as const;
+        }
         const local = current.messages.filter(
           ({ role }) => role === "user" || role === "assistant",
         );
@@ -199,11 +204,12 @@ const make = Effect.gen(function* () {
               native.messages[index]?.role === message.role &&
               native.messages[index]?.text.trim() === message.text.trim(),
           )
-        )
-          return false;
+        ) {
+          return "skipped" as const;
+        }
         const extra = native.messages.slice(local.length);
-        if (extra.length === 0) return true;
-        if (extra.at(-1)?.role !== "assistant") return false;
+        if (extra.length === 0) return "matched" as const;
+        if (extra.at(-1)?.role !== "assistant") return "retry" as const;
         const firstOrdinal = current.turnItems.reduce(
           (max, item) => Math.max(max, item.ordinal),
           0,
@@ -218,7 +224,7 @@ const make = Effect.gen(function* () {
             }),
           ),
         });
-        return true;
+        return "matched" as const;
       }),
     );
   });
@@ -292,6 +298,7 @@ const make = Effect.gen(function* () {
     );
     const importedThreadIds = new Set<ThreadId>();
     const matchedNativeSessions = new Set<string>();
+    const skippedNativeSessions = new Set<string>();
     let importedCount = 0;
     let skippedCount = 0;
 
@@ -326,9 +333,15 @@ const make = Effect.gen(function* () {
         const imported = yield* Effect.gen(function* () {
           const thread = outcome.thread;
           if (input.targetThreads?.[source.providerSessionId] !== undefined) {
-            const appended = yield* appendSelectedHistory(threadId, input.projectId, thread);
-            if (appended) matchedNativeSessions.add(source.providerSessionId);
-            return appended ? null : false;
+            const status = yield* appendSelectedHistory(threadId, input.projectId, thread);
+            if (status === "matched") {
+              matchedNativeSessions.add(source.providerSessionId);
+              return null;
+            }
+            if (status === "skipped") {
+              skippedNativeSessions.add(source.providerSessionId);
+            }
+            return false;
           }
           if (
             thread.source === "claudeAgent" &&
@@ -362,8 +375,9 @@ const make = Effect.gen(function* () {
           );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
           if (Option.isSome(existing)) {
-            // 后台同步不重新创建用户已删除的会话。
+            // 后台同步不重新创建用户已删除的会话，并标记跳过避免当前文件版本空转重试。
             if (selectedNativeSessions !== undefined && existing.value.thread.deletedAt !== null) {
+              skippedNativeSessions.add(source.providerSessionId);
               return false;
             }
             if (existing.value.thread.projectId !== input.projectId) {
@@ -419,10 +433,14 @@ const make = Effect.gen(function* () {
                 return true;
               }),
             );
-            if (!current) return false;
+            if (!current) {
+              skippedNativeSessions.add(source.providerSessionId);
+              return false;
+            }
             yield* persistRuntime;
             yield* runtimes.recordImportedTranscript({ threadId, source });
             importedThreadIds.add(threadId);
+            matchedNativeSessions.add(source.providerSessionId);
             return null;
           }
 
@@ -560,13 +578,20 @@ const make = Effect.gen(function* () {
           yield* runtimes.recordImportedTranscript({ threadId, source });
           return true;
         }).pipe(
-          Effect.catch((cause) =>
-            Effect.logWarning("Could not import an agent session", {
+          Effect.catch((cause) => {
+            if (
+              cause._tag === "AgentSessionThreadProjectConflictError" ||
+              cause._tag === "AgentSessionThreadModifiedError" ||
+              cause._tag === "AgentSessionUnresumableSessionError"
+            ) {
+              skippedNativeSessions.add(source.providerSessionId);
+            }
+            return Effect.logWarning("Could not import an agent session", {
               provider: outcome.thread.source,
               sessionId: outcome.thread.providerSessionId,
               cause,
-            }).pipe(Effect.as(false)),
-          ),
+            }).pipe(Effect.as(false));
+          }),
         );
         if (imported === true) {
           importedThreadIds.add(threadId);
@@ -585,6 +610,7 @@ const make = Effect.gen(function* () {
         ? {}
         : {
             matchedNativeSessionIds: [...matchedNativeSessions],
+            skippedNativeSessionIds: [...skippedNativeSessions],
           }),
     } satisfies AgentSessionImportResult;
   });

@@ -94,6 +94,7 @@ export const AgentSessionImportResult = Schema.Struct({
   importedCount: NonNegativeInt,
   skippedCount: NonNegativeInt,
   matchedNativeSessionIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  skippedNativeSessionIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
 });
 export type AgentSessionImportResult = typeof AgentSessionImportResult.Type;
 

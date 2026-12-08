@@ -30,6 +30,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ImportedHistory from "../orchestration-v2/importedHistory.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -281,6 +282,18 @@ const makeImporter = Effect.fn(function* (
   const importer = Context.get(context, AgentSessionImporter.AgentSessionImporter);
   return {
     run: importer.importRecentAgentThreads({ projectId }),
+    importSelected: (input: {
+      readonly expectedWorkspaceRoot?: string;
+      readonly nativeSessionIds: ReadonlyArray<string>;
+      readonly targetThreads?: Record<string, ThreadId>;
+    }) =>
+      importer.importRecentAgentThreads({
+        projectId,
+        expectedWorkspaceRoot:
+          input.expectedWorkspaceRoot ?? realScan?.workspaceRoot ?? "/workspace/project",
+        nativeSessionIds: input.nativeSessionIds,
+        ...(input.targetThreads === undefined ? {} : { targetThreads: input.targetThreads }),
+      }),
     importNativeHistory: importer.importNativeHistory,
     published,
   };
@@ -932,4 +945,231 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
       "auto-accept-edits",
     );
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+const seedThreadMessages = Effect.fn(function* (
+  threadId: ThreadId,
+  messages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>,
+) {
+  const sink = yield* EventSink.EventSinkV2;
+  yield* sink.write({
+    events: messages.flatMap((message, index) =>
+      ImportedHistory.importedMessageEvents({
+        prefix: "test-seed",
+        threadId,
+        index,
+        message: { ...message, createdAt: timestamp },
+      }),
+    ),
+  });
+});
+
+it.effect(
+  "importSelected marks shorter or diverged mixed-provider target threads as skipped without events",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const shorter = candidate(CODEX_MODEL_SELECTION, "selected-shorter");
+      const diverged = candidate(CODEX_MODEL_SELECTION, "selected-diverged");
+      const shorterThreadId = yield* seedOwner(shorter);
+      const divergedThreadId = yield* seedOwner(diverged);
+      // 模拟在 T3 侧切换到其他 Provider 后消息比原生 Codex 更长或首回合已分叉。
+      yield* seedThreadMessages(shorterThreadId, [
+        { role: "user", text: "Fix it" },
+        { role: "assistant", text: "Fixed" },
+        { role: "user", text: "Switch to Antigravity" },
+        { role: "assistant", text: "Continued in Antigravity" },
+      ]);
+      yield* seedThreadMessages(divergedThreadId, [
+        { role: "user", text: "Different question" },
+        { role: "assistant", text: "Different answer" },
+      ]);
+
+      const importer = yield* makeImporter([shorter, diverged]);
+      const result = yield* importer.importSelected({
+        nativeSessionIds: ["selected-shorter", "selected-diverged"],
+        targetThreads: {
+          "selected-shorter": shorterThreadId,
+          "selected-diverged": divergedThreadId,
+        },
+      });
+
+      expect(result).toEqual({
+        importedCount: 0,
+        skippedCount: 2,
+        matchedNativeSessionIds: [],
+        skippedNativeSessionIds: ["selected-shorter", "selected-diverged"],
+      });
+      expect(importer.published).toEqual([]);
+      expect(
+        (yield* projections.getThreadRecords(shorterThreadId, ["messages"])).messages,
+      ).toHaveLength(4);
+      expect(
+        (yield* projections.getThreadRecords(divergedThreadId, ["messages"])).messages,
+      ).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "importSelected keeps active runs and trailing user messages retryable instead of skipped",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const activeRun = candidate(CODEX_MODEL_SELECTION, "selected-active-run");
+      const pendingTurn = candidate(CODEX_MODEL_SELECTION, "selected-pending-turn");
+      pendingTurn.thread.messages.push({
+        role: "user",
+        text: "Still working",
+        createdAt: timestamp,
+      });
+      const activeRunThreadId = yield* seedOwner(activeRun);
+      const pendingTurnThreadId = yield* seedOwner(pendingTurn);
+      yield* seedThreadMessages(pendingTurnThreadId, [
+        { role: "user", text: "Fix it" },
+        { role: "assistant", text: "Fixed" },
+      ]);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${activeRunThreadId}:run`),
+            type: "run.updated",
+            threadId: activeRunThreadId,
+            occurredAt: now,
+            payload: {
+              id: RunId.make(`${activeRunThreadId}:run`),
+              threadId: activeRunThreadId,
+              ordinal: 1,
+              providerInstanceId: CODEX_MODEL_SELECTION.instanceId,
+              modelSelection: CODEX_MODEL_SELECTION,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`${activeRunThreadId}:prompt`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+
+      const importer = yield* makeImporter([activeRun, pendingTurn]);
+      const result = yield* importer.importSelected({
+        nativeSessionIds: ["selected-active-run", "selected-pending-turn"],
+        targetThreads: {
+          "selected-active-run": activeRunThreadId,
+          "selected-pending-turn": pendingTurnThreadId,
+        },
+      });
+
+      expect(result).toEqual({
+        importedCount: 0,
+        skippedCount: 2,
+        matchedNativeSessionIds: [],
+        skippedNativeSessionIds: [],
+      });
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "importSelected matches completed target-thread appends and already-aligned target threads",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const appended = candidate(CODEX_MODEL_SELECTION, "selected-append");
+      appended.thread.messages.push(
+        { role: "user", text: "Follow up", createdAt: timestamp },
+        { role: "assistant", text: "Done", createdAt: timestamp },
+      );
+      const aligned = candidate(CODEX_MODEL_SELECTION, "selected-aligned");
+      const appendedThreadId = yield* seedOwner(appended);
+      const alignedThreadId = yield* seedOwner(aligned);
+      yield* seedThreadMessages(appendedThreadId, [
+        { role: "user", text: "Fix it" },
+        { role: "assistant", text: "Fixed" },
+      ]);
+      yield* seedThreadMessages(alignedThreadId, [
+        { role: "user", text: "Fix it" },
+        { role: "assistant", text: "Fixed" },
+      ]);
+
+      const importer = yield* makeImporter([appended, aligned]);
+      const result = yield* importer.importSelected({
+        nativeSessionIds: ["selected-append", "selected-aligned"],
+        targetThreads: {
+          "selected-append": appendedThreadId,
+          "selected-aligned": alignedThreadId,
+        },
+      });
+
+      expect(result).toEqual({
+        importedCount: 0,
+        skippedCount: 0,
+        matchedNativeSessionIds: ["selected-append", "selected-aligned"],
+        skippedNativeSessionIds: [],
+      });
+      expect(
+        (yield* projections.getThreadRecords(appendedThreadId, ["messages"])).messages.map(
+          (message) => message.text,
+        ),
+      ).toEqual(["Fix it", "Fixed", "Follow up", "Done"]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "importSelected reports deleted import threads as skipped and updated runless imports as matched",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const deleted = candidate(CODEX_MODEL_SELECTION, "selected-deleted-import");
+      const updated = candidate(CODEX_MODEL_SELECTION, "selected-updated-import");
+      yield* (yield* makeImporter([deleted, updated])).run;
+
+      const deletedThreadId = importId(deleted);
+      const { thread: deletedThread } = yield* projections.getThreadRecords(deletedThreadId, []);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${deletedThreadId}:deleted`),
+            type: "thread.deleted",
+            threadId: deletedThreadId,
+            providerInstanceId: deletedThread.providerInstanceId,
+            occurredAt: now,
+            payload: { ...deletedThread, deletedAt: now, updatedAt: now },
+          },
+        ],
+      });
+
+      const deletedContinued = candidate(CODEX_MODEL_SELECTION, "selected-deleted-import");
+      deletedContinued.source.size += 50;
+      deletedContinued.source.mtimeMs += 1;
+      const updatedContinued = candidate(CODEX_MODEL_SELECTION, "selected-updated-import");
+      updatedContinued.source.size += 50;
+      updatedContinued.source.mtimeMs += 1;
+      updatedContinued.thread.messages.push(
+        { role: "user", text: "Next", createdAt: timestamp },
+        { role: "assistant", text: "Updated", createdAt: timestamp },
+      );
+
+      const importer = yield* makeImporter([deletedContinued, updatedContinued]);
+      const result = yield* importer.importSelected({
+        nativeSessionIds: ["selected-deleted-import", "selected-updated-import"],
+      });
+
+      expect(result).toEqual({
+        importedCount: 0,
+        skippedCount: 1,
+        matchedNativeSessionIds: ["selected-updated-import"],
+        skippedNativeSessionIds: ["selected-deleted-import"],
+      });
+      expect(
+        (yield* projections.getThreadRecords(importId(updated), ["messages"])).messages.map(
+          (message) => message.text,
+        ),
+      ).toEqual(["Fix it", "Fixed", "Next", "Updated"]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
