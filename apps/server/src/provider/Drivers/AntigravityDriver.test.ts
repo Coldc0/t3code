@@ -454,10 +454,14 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             h.profileDirectory,
             "--app-data-dir",
             "antigravity-acp",
+            "--cloud_code_endpoint",
+            expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/),
           ]);
           expect(launch.profileDirectory).toBe(h.profileDirectory);
           expect(launch.forceFileStorage).toBe("1");
           expect(launch.extendEnv).toBe(false);
+          expect(launch.environment.NO_PROXY).toContain("127.0.0.1");
+          expect(launch.environment.NO_PROXY).toContain("localhost");
         }
         for (const launch of h.launches) expect(launch.credentialKeys).toEqual([]);
         expect(h.releases).toEqual([h.first.version, h.second.version]);
@@ -567,6 +571,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             h.profileDirectory,
             "--app-data-dir",
             "antigravity-acp",
+            "--cloud_code_endpoint",
+            expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/),
           ]);
           expect(
             (yield* h.readRequests)
@@ -1431,5 +1437,26 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       expect(usageArgs()).toEqual([["usage", "--json"]]);
       yield* h.assertClosed;
     }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "omits --cloud_code_endpoint when T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY=0",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          environment: [{ name: "T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY", value: "0" }],
+        });
+        yield* h.refresh();
+        const agentLaunches = h.launches.filter((launch) => launch.agent);
+        expect(agentLaunches).toHaveLength(1);
+        expect(agentLaunches[0]?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          h.profileDirectory,
+          "--app-data-dir",
+          "antigravity-acp",
+        ]);
+        yield* h.assertClosed;
+      }),
   );
 });

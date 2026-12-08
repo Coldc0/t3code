@@ -198,15 +198,52 @@ function quoteBrowserArgument(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+function mergeNoProxyLoopback(rawValue: string | undefined): string {
+  const entries = (rawValue ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const seen = new Set(entries.map((entry) => entry.toLowerCase()));
+  for (const required of ["127.0.0.1", "localhost"]) {
+    if (!seen.has(required)) {
+      entries.push(required);
+      seen.add(required);
+    }
+  }
+  return entries.join(",");
+}
+
+function isLoopbackEndpointUrl(endpoint: string | undefined): boolean {
+  if (!endpoint) return false;
+  try {
+    const parsed = new URL(endpoint);
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 function antigravityEnvironment(
   profile: AntigravityProfile,
   baseEnv: NodeJS.ProcessEnv,
   auth: AntigravityAuthConfig,
+  cloudCodeEndpoint?: string,
 ) {
   const environment: NodeJS.ProcessEnv = {};
+  const bypassLoopbackProxy = isLoopbackEndpointUrl(cloudCodeEndpoint);
+  let existingNoProxy: string | undefined;
+  let existingLowerNoProxy: string | undefined;
   for (const [key, value] of Object.entries(baseEnv)) {
     // Windows treats environment keys as case-insensitive. Remove aliases too.
-    if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
+    const upper = key.toUpperCase();
+    if (bypassLoopbackProxy && upper === "NO_PROXY") {
+      if (key === "NO_PROXY") existingNoProxy = value;
+      else if (key === "no_proxy") existingLowerNoProxy = value;
+      else if (existingNoProxy === undefined) existingNoProxy = value;
+      continue;
+    }
+    if (!removedEnvironmentKeys.has(upper)) environment[key] = value;
   }
   // Put the GCP pair in settings.json because GOOGLE_API_KEY takes precedence in the environment.
   const credential =
@@ -215,8 +252,15 @@ function antigravityEnvironment(
       : auth.authMethod === "agent-platform" && auth.apiKey
         ? { GOOGLE_API_KEY: auth.apiKey }
         : {};
+  const noProxyOverride = bypassLoopbackProxy
+    ? (() => {
+        const merged = mergeNoProxyLoopback(existingNoProxy ?? existingLowerNoProxy);
+        return { NO_PROXY: merged, no_proxy: merged };
+      })()
+    : {};
   return {
     ...environment,
+    ...noProxyOverride,
     ...credential,
     ...(profile.caBundlePath !== undefined &&
     baseEnv.SSL_CERT_FILE === undefined &&
@@ -578,7 +622,10 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly cwd: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
+  readonly cloudCodeEndpoint?: string;
 }): AcpSessionRuntime.AcpSpawnInput {
+  const endpoint = input.cloudCodeEndpoint?.trim();
+  const normalizedEndpoint = endpoint && endpoint.length > 0 ? endpoint : undefined;
   return {
     command: input.installation.executablePath,
     args: [
@@ -588,12 +635,14 @@ export function buildAntigravityAcpSpawnInput(input: {
       "--app-data-dir",
       // The CLI joins this beneath gemini-dir, including when the value is absolute.
       "antigravity-acp",
+      ...(normalizedEndpoint ? ["--cloud_code_endpoint", normalizedEndpoint] : []),
     ],
     cwd: input.cwd,
     env: antigravityEnvironment(
       input.profile,
       input.baseEnv ?? process.env,
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
+      normalizedEndpoint,
     ),
     extendEnv: false,
   };

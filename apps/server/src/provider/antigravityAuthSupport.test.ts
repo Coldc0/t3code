@@ -146,6 +146,34 @@ describe("Antigravity process environment", () => {
         .SSH_CONNECTION,
     ).toBe("127.0.0.1 0 127.0.0.1 0");
   });
+
+  it("passes --cloud_code_endpoint and ensures loopback NO_PROXY entries without mutating callers", () => {
+    const baseEnv = {
+      PATH: "/usr/bin",
+      HTTPS_PROXY: "http://127.0.0.1:7897",
+      NO_PROXY: ".example.com",
+    };
+    const spawn = buildAntigravityAcpSpawnInput({
+      installation: { executablePath: "/usr/bin/agy" },
+      profile,
+      cwd: "/project",
+      baseEnv,
+      cloudCodeEndpoint: "http://127.0.0.1:54321",
+    });
+
+    expect(spawn.args).toEqual([
+      "acp",
+      "--gemini-dir",
+      profile.geminiHome,
+      "--app-data-dir",
+      "antigravity-acp",
+      "--cloud_code_endpoint",
+      "http://127.0.0.1:54321",
+    ]);
+    expect(spawn.env?.NO_PROXY).toBe(".example.com,127.0.0.1,localhost");
+    expect(spawn.env?.no_proxy).toBe(".example.com,127.0.0.1,localhost");
+    expect(baseEnv.NO_PROXY).toBe(".example.com");
+  });
 });
 
 describe("Antigravity authorization URL", () => {

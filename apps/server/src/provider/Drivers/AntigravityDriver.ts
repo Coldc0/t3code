@@ -66,6 +66,11 @@ import {
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import {
+  acquireAntigravityCloudCodeProxy,
+  ANTIGRAVITY_CLOUD_CODE_PROXY_MARKER,
+  isAntigravityCloudCodeProxyEnabled,
+} from "../antigravityCloudCodeProxy.ts";
+import {
   antigravityModelOptions,
   antigravityServesT3Code,
   antigravitySessionMode,
@@ -445,6 +450,26 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    const cloudCodeProxy =
+      auth.authMethod === "oauth-personal" && isAntigravityCloudCodeProxyEnabled(processEnvironment)
+        ? yield* acquireAntigravityCloudCodeProxy({ env: processEnvironment }).pipe(
+            Effect.tap((proxy) =>
+              Effect.logInfo(ANTIGRAVITY_CLOUD_CODE_PROXY_MARKER, {
+                driver: DRIVER,
+                instanceId,
+                endpoint: proxy.endpoint,
+                upstream: proxy.upstream,
+                proxyUrl: proxy.proxyUrl ?? null,
+              }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                "Antigravity HTTP/2 keepalive proxy failed to start; falling back to direct endpoint.",
+                { driver: DRIVER, instanceId, cause },
+              ).pipe(Effect.as(undefined)),
+            ),
+          )
+        : undefined;
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
@@ -605,6 +630,7 @@ export const AntigravityDriver: ProviderDriver<
     const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
+      options?: { readonly useCloudCodeProxy?: boolean },
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -652,6 +678,7 @@ export const AntigravityDriver: ProviderDriver<
             : cause,
         ),
       );
+      const useCloudCodeProxy = options?.useCloudCodeProxy ?? true;
       return {
         executable,
         spawn: buildAntigravityAcpSpawnInput({
@@ -660,6 +687,9 @@ export const AntigravityDriver: ProviderDriver<
           cwd,
           baseEnv,
           auth,
+          ...(useCloudCodeProxy && cloudCodeProxy
+            ? { cloudCodeEndpoint: cloudCodeProxy.endpoint }
+            : {}),
         }),
       };
     });
@@ -838,7 +868,9 @@ export const AntigravityDriver: ProviderDriver<
               }),
           ),
         );
-      const { spawn } = yield* prepareSpawn(cwd, processEnvironment);
+      const { spawn } = yield* prepareSpawn(cwd, processEnvironment, {
+        useCloudCodeProxy: false,
+      });
       const failed = (detail: string, cause?: unknown) =>
         new ProviderSetupError({ instanceId, operation: "start", detail, cause });
       // Without a display it prints the link only, instead of opening a browser on this machine.

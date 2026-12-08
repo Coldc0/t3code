@@ -179,8 +179,13 @@ def stage(stock, repo, target, tag, source_commit, upstream_commit):
         if marker not in path.read_bytes():
             raise ValueError(f"Plus enhancement missing from {path.name}: {marker}")
     server = repo / "apps/server/dist"
-    if not any(b"antigravityInactivityRetryLimit" in p.read_bytes() for p in server.glob("server-*.mjs")):
+    server_chunks = [*server.glob("*.mjs")]
+    if not any(b"antigravityInactivityRetryLimit" in p.read_bytes() for p in server_chunks):
         raise ValueError("Plus retry setting missing from backend")
+    if not any(b"antigravity-cloudcode-h2-proxy" in p.read_bytes() for p in server_chunks):
+        raise ValueError("Plus H2 keepalive proxy missing from backend")
+    if not any(b"agentSessions.importSelected" in p.read_bytes() for p in server_chunks):
+        raise ValueError("Plus incremental session sync missing from backend")
     if not any("Antigravity 自动续跑上限".encode() in p.read_bytes()
                for p in (server / "client/assets").glob("*.js")):
         raise ValueError("Plus retry setting missing from the settings UI")
@@ -270,7 +275,9 @@ def update(repo, app, state):
             "apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts",
             "apps/server/src/orchestration-v2/IdleCompaction.test.ts",
             "apps/server/src/serverSettings.test.ts", "packages/contracts/src/settings.test.ts",
-            "packages/client-runtime/src/state/contextWindow.test.ts", cwd=checkout)
+            "packages/client-runtime/src/state/contextWindow.test.ts",
+            "apps/server/src/provider/antigravityCloudCodeProxy.test.ts",
+            "apps/server/src/provider/antigravityAuthSupport.test.ts", cwd=checkout)
         build_env = {**os.environ, "APP_VERSION": tag[1:]}
         run("pnpm", "exec", "vp", "run", "--filter", "t3", "build", cwd=checkout, env=build_env)
         desktop = checkout / "apps/desktop"
