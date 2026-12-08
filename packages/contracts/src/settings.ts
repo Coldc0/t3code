@@ -920,6 +920,9 @@ const antigravityGcpFieldVisibility = {
   values: ["oauth-business", "agent-platform"],
 } satisfies ProviderSettingsFormAnnotation["visibleWhen"];
 
+export const DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS = 200_000;
+const ANTIGRAVITY_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|0|[5-9]\d{4}|[1-9]\d{5}|1000000)$/;
+
 export const AntigravitySettings = makeProviderSettingsSchema(
   {
     enabled: Schema.Boolean.pipe(
@@ -978,6 +981,33 @@ export const AntigravitySettings = makeProviderSettingsSchema(
         },
       }),
     ),
+    autoCompactWindow: TrimmedString.check(
+      Schema.isPattern(ANTIGRAVITY_AUTO_COMPACT_WINDOW_PATTERN),
+    ).pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Auto-compact after",
+        description:
+          "Compact after 50,000 to 1,000,000 tokens. Leave empty to use 200,000, or enter 0 to disable.",
+        providerSettingsForm: {
+          placeholder: "200000",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    idleCompaction: InstanceIdleCompaction.pipe(
+      Schema.withDecodingDefault(Effect.succeed("default" as const)),
+      Schema.annotateKey({
+        title: "Compact idle threads",
+        description:
+          "Whether to compact Antigravity threads over the threshold after each turn and before sending. Overrides the default in Providers > Advanced.",
+        providerSettingsForm: {
+          control: "select",
+          options: INSTANCE_IDLE_COMPACTION_MODES,
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
     binaryPath: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
@@ -991,7 +1021,17 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  {
+    order: [
+      "authMethod",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "autoCompactWindow",
+      "idleCompaction",
+      "binaryPath",
+    ],
+  },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
@@ -1443,6 +1483,10 @@ export const CloudSpeechCredentials = Schema.Struct({
   elevenlabs: CloudSpeechCredential,
 });
 
+const AntigravityInactivityRetryLimit = Schema.NullOr(
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+);
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1470,6 +1514,10 @@ export const ServerSettings = Schema.Struct({
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
+  ),
+  /** null 时沿用 Antigravity 后端启动配置。 */
+  antigravityInactivityRetryLimit: AntigravityInactivityRetryLimit.pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /** Holds an OS sleep inhibitor while any run is active; closing a laptop lid still sleeps it. */
   keepAwakeWhileAgentsWork: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
@@ -2029,6 +2077,7 @@ export const resolveTextGenerationSelectionEnabled = (
   resolveProjectProviderInstanceEnabled(settings, projectId, instanceId);
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+const decodeAntigravitySettings = Schema.decodeUnknownOption(AntigravitySettings);
 
 type IdleCompactionSettings = Pick<ServerSettings, "compactIdleThreads" | "idleCompaction">;
 
@@ -2070,11 +2119,41 @@ export const resolveIdleCompaction = (
   const instance = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
-  const override = decodeClaudeSettings(instance?.config ?? {}).pipe(
-    Option.map((config) => config.idleCompaction),
-    Option.getOrElse(() => "default" as const),
-  );
+  const override =
+    instance?.driver === "antigravity"
+      ? decodeAntigravitySettings(instance.config ?? {}).pipe(
+          Option.map((config) => config.idleCompaction),
+          Option.getOrElse(() => "default" as const),
+        )
+      : decodeClaudeSettings(instance?.config ?? {}).pipe(
+          Option.map((config) => config.idleCompaction),
+          Option.getOrElse(() => "default" as const),
+        );
   return override === "default" ? globalIdleCompaction(settings) : override;
+};
+
+/**
+ * Token threshold above which Antigravity threads auto-compact, or null when disabled via `0`
+ * or `idleCompaction: "off"`.
+ */
+export const resolveAntigravityAutoCompactTokens = (
+  settings: Pick<ServerSettings, "providerInstances" | "compactIdleThreads" | "idleCompaction">,
+  instanceId: ProviderInstanceId,
+): number | null => {
+  if (resolveIdleCompaction(settings, instanceId) === "off") return null;
+  const instance = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  const rawWindow = decodeAntigravitySettings(instance?.config ?? {}).pipe(
+    Option.map((config) => config.autoCompactWindow),
+    Option.getOrElse(() => ""),
+  );
+  if (rawWindow === "") return DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS;
+  if (rawWindow === "0") return null;
+  const parsed = Number(rawWindow);
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS;
 };
 
 export const ServerSettingsOperation = Schema.Literals([
@@ -2202,6 +2281,7 @@ export const ServerSettingsPatch = Schema.Struct({
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
+  antigravityInactivityRetryLimit: Schema.optionalKey(AntigravityInactivityRetryLimit),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),

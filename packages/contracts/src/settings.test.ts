@@ -9,10 +9,13 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  AntigravitySettings,
   ClientSettingsSchema,
   ClaudeSettings,
+  DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS,
   DEFAULT_SERVER_SETTINGS,
   requiredScopesForProjectMutation,
+  resolveAntigravityAutoCompactTokens,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -156,6 +159,49 @@ describe("resolveIdleCompaction", () => {
     );
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claude_personal"))).toBe("off");
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claudeAgent"))).toBe("off");
+  });
+
+  it("lets an Antigravity instance configure or disable its auto-compact threshold", () => {
+    const decodeAntigravity = Schema.decodeUnknownSync(AntigravitySettings);
+    for (const valid of ["", "0", "50000", "200000", "1000000"]) {
+      expect(decodeAntigravity({ autoCompactWindow: valid }).autoCompactWindow).toBe(valid);
+    }
+    for (const invalid of ["200k", "49999", "050000", "1000001", "-1"]) {
+      expect(() => decodeAntigravity({ autoCompactWindow: invalid })).toThrow();
+    }
+
+    const antigravity = ProviderInstanceId.make("antigravity");
+    const custom = ProviderInstanceId.make("antigravity_custom");
+    const disabled = ProviderInstanceId.make("antigravity_disabled");
+    const offByOverride = ProviderInstanceId.make("antigravity_off");
+    const base = decodeServerSettings({
+      idleCompaction: "onReturn",
+      providerInstances: {
+        [antigravity]: { driver: "antigravity" },
+        [custom]: { driver: "antigravity", config: { autoCompactWindow: "150000" } },
+        [disabled]: { driver: "antigravity", config: { autoCompactWindow: "0" } },
+        [offByOverride]: { driver: "antigravity", config: { idleCompaction: "off" } },
+      },
+    });
+    expect(resolveAntigravityAutoCompactTokens(base, antigravity)).toBe(
+      DEFAULT_ANTIGRAVITY_AUTO_COMPACT_TOKENS,
+    );
+    expect(resolveAntigravityAutoCompactTokens(base, custom)).toBe(150_000);
+    expect(resolveAntigravityAutoCompactTokens(base, disabled)).toBeNull();
+    expect(resolveAntigravityAutoCompactTokens(base, offByOverride)).toBeNull();
+
+    const globalOff = decodeServerSettings({
+      idleCompaction: "off",
+      providerInstances: {
+        [antigravity]: { driver: "antigravity" },
+        [custom]: {
+          driver: "antigravity",
+          config: { idleCompaction: "onReturn", autoCompactWindow: "120000" },
+        },
+      },
+    });
+    expect(resolveAntigravityAutoCompactTokens(globalOff, antigravity)).toBeNull();
+    expect(resolveAntigravityAutoCompactTokens(globalOff, custom)).toBe(120_000);
   });
 
   it("keeps the legacy switch a boolean, as shipped clients decode it", () => {

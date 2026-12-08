@@ -1,4 +1,5 @@
 import {
+  resolveAntigravityAutoCompactTokens,
   resolveIdleCompaction,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
@@ -261,8 +262,18 @@ export function shouldOfferResumeCompaction(input: {
   readonly usedTokens: number | null | undefined;
   readonly updatedAt: string | null | undefined;
   readonly promptCacheTtlMs?: number | undefined;
+  readonly minTokens?: number | null | undefined;
   readonly now: string;
 }): boolean {
+  if (input.provider === "antigravity") {
+    const threshold = input.minTokens;
+    return (
+      typeof threshold === "number" &&
+      Number.isFinite(threshold) &&
+      threshold > 0 &&
+      (input.usedTokens ?? 0) >= threshold
+    );
+  }
   if (
     input.provider !== "claudeAgent" ||
     (input.usedTokens ?? 0) < COMPACTION_SUGGESTION_MIN_TOKENS
@@ -339,6 +350,16 @@ export function compactBeforeSendTokens(input: {
   ) {
     return null;
   }
+  const lastUserMessage = input.visibleTurnItems.findLast(
+    ({ item }) => item.type === "user_message",
+  )?.item;
+  if (
+    lastUserMessage?.type === "user_message" &&
+    COMPACT_COMMAND_PATTERN.test(lastUserMessage.text) &&
+    lastUserMessage.attachments.length === 0
+  ) {
+    return null;
+  }
   const activeProviderThreadId = projection.thread.activeProviderThreadId;
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === activeProviderThreadId,
@@ -353,12 +374,17 @@ export function compactBeforeSendTokens(input: {
     liveUsage,
     providerThread,
   );
+  const minTokens =
+    provider.driver === "antigravity"
+      ? resolveAntigravityAutoCompactTokens(input.settings, provider.instanceId)
+      : undefined;
   return contextWindow !== null &&
     shouldOfferResumeCompaction({
       provider: provider.driver,
       usedTokens: contextWindow.usedTokens,
       updatedAt: contextWindow.updatedAt,
       promptCacheTtlMs: liveUsage?.promptCacheTtlMs,
+      minTokens,
       now: input.now,
     })
     ? contextWindow.usedTokens

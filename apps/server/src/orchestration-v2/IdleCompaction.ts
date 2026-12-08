@@ -10,6 +10,8 @@ const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
 // Start this long before the cache expires: enough for the session to resume
 // and send the compaction while the cache is still warm.
 const LEAD_MS = 2 * 60_000;
+const ANTIGRAVITY_DRIVER = "antigravity";
+const COMPACT_COMMAND_PATTERN = /^\/compact(?:\s|$)/i;
 
 export type IdleCompactionRecords = Pick<
   OrchestrationV2ThreadProjection,
@@ -41,6 +43,9 @@ export function idleCompactionWindow(
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
+  options?: {
+    readonly antigravityMinContextTokens?: number | null | undefined;
+  },
 ): {
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
@@ -61,7 +66,7 @@ export function idleCompactionWindow(
   if (latestRun?.status !== "completed" || latestRun.completedAt === null) return null;
   const message = messages.find((candidate) => candidate.id === latestRun.userMessageId);
   // Never compact a compaction, so one idle spell compacts at most once.
-  if (message === undefined || message.text.trim().toLowerCase() === "/compact") return null;
+  if (message === undefined || COMPACT_COMMAND_PATTERN.test(message.text.trim())) return null;
   if (
     runtimeRequests.some((request) => request.status === "pending") ||
     // A pending merge-back belongs to the user's next message.
@@ -87,9 +92,9 @@ export function idleCompactionWindow(
   const providerThread = providerThreads.find(
     (candidate) => candidate.id === thread.activeProviderThreadId,
   );
-  // The thread's current selection receives the /compact, so it must still be this Claude session.
+  // The thread's current selection receives the /compact, so it must still be this provider session.
   if (
-    providerThread?.driver !== "claudeAgent" ||
+    providerThread === undefined ||
     providerThread.id !== latestRun.providerThreadId ||
     providerThread.providerInstanceId !== thread.providerInstanceId ||
     latestRun.providerInstanceId !== thread.providerInstanceId
@@ -99,6 +104,19 @@ export function idleCompactionWindow(
     .filter((turn) => turn.providerThreadId === providerThread.id && turn.tokenUsage !== undefined)
     .map((turn) => turn.tokenUsage!)
     .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+  if (providerThread.driver === ANTIGRAVITY_DRIVER) {
+    const threshold = options?.antigravityMinContextTokens;
+    if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) {
+      return null;
+    }
+    const usedTokens =
+      providerThread.contextUsage === null
+        ? 0
+        : (providerThread.contextUsage?.usedTokens ?? usages[0]?.usedTokens ?? 0);
+    if (usedTokens < threshold) return null;
+    return { runId: latestRun.id, startMs: nowMs, endMs: nowMs };
+  }
+  if (providerThread.driver !== "claudeAgent") return null;
   if ((usages[0]?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
   // A request served fully from cache creates no cache entry and reports no
   // TTL, but it still refreshes the cache. Treat it as unknown and skip.

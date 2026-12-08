@@ -1,0 +1,38 @@
+.t3-frozen-rim,
+.t3-snowfield {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+}
+.t3-snowfield {
+  left: 0;
+  width: 100%;
+  z-index: 12;
+}
+.t3-frozen-rim {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 11;
+  border-radius: inherit;
+  background:
+    linear-gradient(
+      118deg,
+      transparent 13%,
+      #b5eaff09 19%,
+      transparent 29%,
+      transparent 65%,
+      #cdefff08 77%,
+      transparent 85%
+    ),
+    radial-gradient(ellipse at 100% 0, #a6dff32d, transparent 47%),
+    radial-gradient(ellipse at 0 100%, #9ac8df24, transparent 42%),
+    linear-gradient(180deg, #c6e9f21b, transparent 16%, transparent 76%, #8bbcd21c);
+  box-shadow:
+    inset 0 1px 0 #e6faff38,
+    inset 1px 0 1px #c6e5f05a,
+    inset -2px -2px 2px #84bcd350,
+    inset 0 -4px 5px #80adbd18,
+    0 2px 5px #081a2640;
+}

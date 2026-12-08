@@ -1047,7 +1047,7 @@ describe("AntigravityAdapterV2 silent prompts", () => {
         .pipe(Effect.forkScoped);
       yield* Deferred.await(replied);
       // Exactly the deadline: a longer jump would also fire the outcome check's own timeout.
-      yield* TestClock.adjust("15 minutes");
+      yield* TestClock.adjust("3 minutes");
       const ended = Option.getOrUndefined(yield* Fiber.join(terminal));
       assert.equal(
         ended?.type === "turn.terminal" && ended.status,
@@ -2662,10 +2662,14 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
   // A wake run has no prompt of its own, yet agy can keep working in it for minutes.
   it.effect("steers a continuation run that keeps working after its wake", () =>
     Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<ReadonlyArray<EffectAcpSchema.ContentBlock>>();
       const opened = yield* openSessionWithRunningCommand(
         { IsDaemon: true, WaitMsBeforeAsync: 500 },
         undefined,
         { agentVersion: "1.5.11", holdsFirstPrompt: false },
+        {
+          onSteerPrompt: ({ prompt }) => Queue.offer(dispatched, prompt).pipe(Effect.as(undefined)),
+        },
       );
       const { session, providerThread, command, offers, send, startTurn, until, throughTerminal } =
         opened;
@@ -2712,10 +2716,28 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.equal(opened.cancels(), 0, "a steer must not cancel the agent's work");
       assert.lengthOf(opened.prompts, 2);
-      assert.deepEqual(opened.prompts[1]!.prompt, [{ type: "text", text: "Skip the build" }]);
+      assert.deepEqual(yield* Queue.take(dispatched), [{ type: "text", text: "Skip the build" }]);
 
       yield* send({ sessionUpdate: "tool_call_update", ...followUp, status: "completed" });
-      yield* TestClock.adjust("16 minutes");
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        yield* TestClock.adjust("3 minutes");
+        const retry = (yield* until(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
+        )).at(-1);
+        assert.equal(
+          retry?.type === "turn_item.updated" && retry.turnItem.providerTurnId,
+          providerTurnId,
+        );
+        assert.deepInclude(
+          retry?.type === "turn_item.updated" && retry.turnItem.type === "error"
+            ? retry.turnItem.retry
+            : undefined,
+          { attempt, maxAttempts: 6 },
+        );
+        const prompt = yield* Queue.take(dispatched);
+        assert.include(JSON.stringify(prompt), "Continue from where you left off.");
+      }
+      yield* TestClock.adjust("3 minutes");
       const silent = yield* until((event) => event.type === "turn.terminal");
       const terminal = silent.at(-1);
       assert.equal(
@@ -2723,6 +2745,12 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         "failed",
         "a silent steer prompt must still hit the inactivity timeout",
       );
+      assert.equal(terminal?.type === "turn.terminal" && terminal.providerTurnId, providerTurnId);
+      assert.include(
+        terminal?.type === "turn.terminal" && terminal.failure?.message,
+        "6 automatic retries",
+      );
+      assert.lengthOf(opened.prompts, 8);
     }).pipe(Effect.provide(layerSession)),
   );
 

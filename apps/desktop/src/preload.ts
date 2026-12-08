@@ -1,3 +1,5 @@
+import "./composerSnow.ts";
+import "./meter/preload.mjs";
 import type {
   DesktopBridge,
   DesktopPreviewAnnotationVoiceEvent,

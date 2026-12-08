@@ -2352,6 +2352,11 @@ export function ThreadsSettingsPanel() {
   );
 }
 
+const plusRetryLabel = "Antigravity 自动续跑上限";
+const plusRetryDescription =
+  "每轮无进展超时后的自动续跑次数。填 0 关闭，留空沿用启动配置（默认 6 次）。";
+const plusRetryPlaceholder = "默认";
+
 export function MaintenanceSettingsPanel() {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -2428,6 +2433,30 @@ export function MaintenanceSettingsPanel() {
                 updateSettings({ continueThreadsAfterServerUpdate: Boolean(checked) })
               }
               aria-label={gt`Continue threads after restarts`}
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          settingKeys={["antigravityInactivityRetryLimit"]}
+          title={plusRetryLabel}
+          description={plusRetryDescription}
+          control={
+            <DraftInput
+              size="sm"
+              inputMode="numeric"
+              className="w-full sm:w-24"
+              aria-label={plusRetryLabel}
+              placeholder={plusRetryPlaceholder}
+              value={settings.antigravityInactivityRetryLimit?.toString() ?? ""}
+              normalizeDraft={(previous, next) =>
+                /^\d*$/.test(next) && Number.isSafeInteger(Number(next)) ? next : previous
+              }
+              onCommit={(value) =>
+                updateSettings({
+                  antigravityInactivityRetryLimit: value === "" ? null : Number(value),
+                })
+              }
             />
           }
         />

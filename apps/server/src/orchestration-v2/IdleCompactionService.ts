@@ -2,9 +2,12 @@ import {
   CommandId,
   IDLE_COMPACTION_TEXT,
   MessageId,
+  resolveAntigravityAutoCompactTokens,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
+  type ProviderInstanceId,
   type RunId,
+  type ServerSettings as ContractServerSettings,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -30,6 +33,47 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
 
+  const resolveDriverKind = (
+    current: ContractServerSettings,
+    instanceId: ProviderInstanceId,
+  ): string =>
+    Object.hasOwn(current.providerInstances, instanceId)
+      ? current.providerInstances[instanceId]!.driver
+      : instanceId;
+
+  const resolveThreadCompactionPlan = (
+    current: ContractServerSettings,
+    thread: {
+      readonly projectId: Parameters<typeof resolveProjectProviderInstanceEnabled>[1];
+      readonly providerInstanceId: ProviderInstanceId;
+    },
+  ): { readonly eligible: boolean; readonly antigravityMinContextTokens: number | null } => {
+    if (
+      !resolveProjectProviderInstanceEnabled(current, thread.projectId, thread.providerInstanceId)
+    ) {
+      return { eligible: false, antigravityMinContextTokens: null };
+    }
+    const driver = resolveDriverKind(current, thread.providerInstanceId);
+    if (driver === "claudeAgent") {
+      return {
+        eligible:
+          resolveIdleCompaction(current, thread.providerInstanceId) === "beforeCacheExpires",
+        antigravityMinContextTokens: null,
+      };
+    }
+    if (driver === "antigravity") {
+      const antigravityMinContextTokens = resolveAntigravityAutoCompactTokens(
+        current,
+        thread.providerInstanceId,
+      );
+      return {
+        eligible: antigravityMinContextTokens !== null,
+        antigravityMinContextTokens,
+      };
+    }
+    return { eligible: false, antigravityMinContextTokens: null };
+  };
+
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
     function* (threadId: ThreadId, completedRunId: RunId) {
       let runId = completedRunId;
@@ -37,19 +81,7 @@ export const make = Effect.gen(function* () {
       while (true) {
         const current = yield* settings.getSettings;
         const thread = yield* projections.getThread(threadId);
-        const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
-          ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
-          : thread.providerInstanceId === "claudeAgent";
-        if (
-          !claudeInstance ||
-          resolveIdleCompaction(current, thread.providerInstanceId) !== "beforeCacheExpires" ||
-          !resolveProjectProviderInstanceEnabled(
-            current,
-            thread.projectId,
-            thread.providerInstanceId,
-          )
-        )
-          return;
+        if (!resolveThreadCompactionPlan(current, thread).eligible) return;
         const activeProviderThreadIds =
           thread.activeProviderThreadId === null ? [] : [thread.activeProviderThreadId];
         const records = yield* projections.getThreadRecords(
@@ -66,9 +98,9 @@ export const make = Effect.gen(function* () {
           {
             messageRunIds: [runId],
             turnItemStatuses: ["pending", "running", "waiting"],
-            // The latest run, active runs that hold background work, and rolled-back runs whose
-            // items it ignores.
-            runStatuses: ["preparing", "starting", "running", "rolled_back"],
+            // The latest run, active runs that hold background work, queued user messages, and
+            // rolled-back runs whose items it ignores.
+            runStatuses: ["preparing", "queued", "starting", "running", "rolled_back"],
             includeLatestRun: true,
             // Without an active provider thread there is no session to compact.
             providerThreadIds: activeProviderThreadIds,
@@ -78,16 +110,8 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
-        if (
-          resolveIdleCompaction(current, records.thread.providerInstanceId) !==
-            "beforeCacheExpires" ||
-          !resolveProjectProviderInstanceEnabled(
-            current,
-            records.thread.projectId,
-            records.thread.providerInstanceId,
-          )
-        )
-          return;
+        const compactionPlan = resolveThreadCompactionPlan(current, records.thread);
+        if (!compactionPlan.eligible) return;
         const latestRun = records.runs
           .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
           .reduce<(typeof records.runs)[number] | undefined>(
@@ -100,7 +124,9 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const window = idleCompactionWindow(records, nowMs);
+        const window = idleCompactionWindow(records, nowMs, {
+          antigravityMinContextTokens: compactionPlan.antigravityMinContextTokens,
+        });
         if (window?.runId !== runId) return;
         if (nowMs < window.startMs) {
           yield* Effect.sleep(Duration.millis(window.startMs - nowMs));

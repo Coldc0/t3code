@@ -69,6 +69,30 @@ describe("ProviderSettingsForm helpers", () => {
       nextProviderConfigWithFieldValue({ launchArgs: "--x" }, autoCompactWindow!, "300000"),
     ).toEqual({ launchArgs: "--x", autoCompactWindow: "300000" });
   });
+
+  it("exposes configurable Antigravity auto-compact window and idle compaction fields", () => {
+    const antigravity = providerClients.get(ProviderDriverKind.make("antigravity"));
+    expect(antigravity).toBeDefined();
+    const fields = deriveProviderSettingsFields(antigravity!);
+    const autoCompactWindow = fields.find((field) => field.key === "autoCompactWindow");
+    const idleCompaction = fields.find((field) => field.key === "idleCompaction");
+    expect(autoCompactWindow).toBeDefined();
+    expect(idleCompaction?.control).toBe("select");
+
+    for (const invalid of ["200k", "49999", "1000001"]) {
+      expect(
+        nextProviderConfigWithFieldValue({ binaryPath: "/bin/agy" }, autoCompactWindow!, invalid),
+      ).toEqual({ binaryPath: "/bin/agy" });
+    }
+    for (const valid of ["0", "50000", "150000", "1000000"]) {
+      expect(nextProviderConfigWithFieldValue({}, autoCompactWindow!, valid)).toEqual({
+        autoCompactWindow: valid,
+      });
+    }
+    expect(
+      nextProviderConfigWithFieldValue({ autoCompactWindow: "150000" }, autoCompactWindow!, ""),
+    ).toBeUndefined();
+  });
 });
 
 describe("reconcileRowsDraft", () => {

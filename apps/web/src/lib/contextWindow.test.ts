@@ -178,6 +178,36 @@ describe("latestProviderTurnTokenUsage", () => {
       }),
     ).toBe(true);
   });
+
+  it("offers Antigravity compaction whenever usedTokens reaches minTokens", () => {
+    expect(
+      shouldOfferResumeCompaction({
+        provider: "antigravity",
+        usedTokens: 200_000,
+        updatedAt: "2026-10-19T12:05:59.000Z",
+        minTokens: 200_000,
+        now: "2026-10-19T12:06:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      shouldOfferResumeCompaction({
+        provider: "antigravity",
+        usedTokens: 199_999,
+        updatedAt: "2026-10-19T10:00:00.000Z",
+        minTokens: 200_000,
+        now: "2026-10-19T12:06:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferResumeCompaction({
+        provider: "antigravity",
+        usedTokens: 500_000,
+        updatedAt: "2026-10-19T10:00:00.000Z",
+        minTokens: null,
+        now: "2026-10-19T12:06:00.000Z",
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("formatContextWindowTokens", () => {

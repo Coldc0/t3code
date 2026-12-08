@@ -490,6 +490,10 @@ export const make = Effect.gen(function* () {
   );
 
   const resolveDisabledReason = Effect.gen(function* () {
+    const plusBuild = yield* fileSystem
+      .exists(environment.path.join(environment.resourcesPath, "plus-build.json"))
+      .pipe(Effect.orElseSucceed(() => false));
+    if (plusBuild) return Option.some("T3 Code Plus uses its local updater.");
     const hasFeedConfig = yield* hasUpdateFeedConfig;
     return Option.fromNullishOr(
       getAutoUpdateDisabledReason({

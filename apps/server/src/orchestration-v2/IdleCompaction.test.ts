@@ -190,6 +190,89 @@ describe("idleCompactionWindow", () => {
     };
     expect(idleCompactionWindow(sideChat, NOW_MS)).toBeNull();
   });
+
+  it("compacts antigravity threads immediately once contextUsage crosses the threshold", () => {
+    const antigravityInstance = ProviderInstanceId.make("antigravity");
+    const makeAntigravity = (
+      usedTokens: number | null,
+      overrides: Partial<ReturnType<typeof records>> = {},
+    ) => {
+      const base = records({ usedTokens: 100 });
+      return {
+        ...base,
+        thread: { ...base.thread, providerInstanceId: antigravityInstance },
+        runs: base.runs.map((run) => ({ ...run, providerInstanceId: antigravityInstance })),
+        providerThreads: [
+          {
+            ...base.providerThreads[0]!,
+            driver: ProviderDriverKind.make("antigravity"),
+            providerInstanceId: antigravityInstance,
+            contextUsage: usedTokens === null ? null : { usedTokens },
+          },
+        ],
+        ...overrides,
+      };
+    };
+
+    expect(
+      idleCompactionWindow(makeAntigravity(200_000), NOW_MS, {
+        antigravityMinContextTokens: 200_000,
+      }),
+    ).toEqual({ runId, startMs: NOW_MS, endMs: NOW_MS });
+
+    expect(
+      idleCompactionWindow(makeAntigravity(199_999), NOW_MS, {
+        antigravityMinContextTokens: 200_000,
+      }),
+    ).toBeNull();
+
+    expect(
+      idleCompactionWindow(makeAntigravity(150_000), NOW_MS, {
+        antigravityMinContextTokens: 150_000,
+      }),
+    ).toEqual({ runId, startMs: NOW_MS, endMs: NOW_MS });
+
+    expect(
+      idleCompactionWindow(makeAntigravity(null), NOW_MS, {
+        antigravityMinContextTokens: 200_000,
+      }),
+    ).toBeNull();
+
+    expect(
+      idleCompactionWindow(makeAntigravity(250_000), NOW_MS, {
+        antigravityMinContextTokens: null,
+      }),
+    ).toBeNull();
+
+    const compactedWithArgs = makeAntigravity(250_000);
+    compactedWithArgs.messages = [
+      { ...compactedWithArgs.messages[0]!, text: "/compact keep plan" },
+    ];
+    expect(
+      idleCompactionWindow(compactedWithArgs, NOW_MS, {
+        antigravityMinContextTokens: 200_000,
+      }),
+    ).toBeNull();
+
+    const withQueued = makeAntigravity(250_000);
+    withQueued.runs = [
+      ...withQueued.runs,
+      {
+        ...withQueued.runs[0]!,
+        id: RunId.make("run-queued"),
+        ordinal: 2,
+        userMessageId: MessageId.make("message-queued"),
+        status: "queued",
+        startedAt: null,
+        completedAt: null,
+      },
+    ];
+    expect(
+      idleCompactionWindow(withQueued, NOW_MS, {
+        antigravityMinContextTokens: 200_000,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("IdleCompactionService", () => {
@@ -200,13 +283,37 @@ describe("IdleCompactionService", () => {
     { mode: "beforeCacheExpires", projectDisabled: true, reads: 0 },
     { mode: "beforeCacheExpires", driver: "codex", instance: "codex", reads: 0 },
     { mode: "beforeCacheExpires", unconfigured: true, reads: 1 },
+    { mode: "onReturn", driver: "antigravity", instance: "antigravity", reads: 1 },
+    {
+      mode: "onReturn",
+      driver: "antigravity",
+      instance: "antigravity",
+      instanceConfig: { autoCompactWindow: "0" },
+      reads: 0,
+    },
+    {
+      mode: "onReturn",
+      driver: "antigravity",
+      instance: "antigravity",
+      instanceConfig: { idleCompaction: "off" },
+      reads: 0,
+    },
+    {
+      mode: "onReturn",
+      driver: "antigravity",
+      instance: "antigravity",
+      instanceConfig: { autoCompactWindow: "120000" },
+      usedTokens: 120_000,
+      reads: 1,
+    },
   ] as const)(
-    "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured",
+    "loads history only for eligible idle compaction: $mode/$override/$enabled/$projectDisabled/$instance/$unconfigured/$usedTokens",
     (scenario) => {
       const test = {
         override: "default",
         enabled: true,
         projectDisabled: false,
+        usedTokens: 250_000,
         ...scenario,
       } as const;
       return Effect.gen(function* () {
@@ -215,7 +322,7 @@ describe("IdleCompactionService", () => {
           "instance" in test ? test.instance : "claudeAgent",
         );
         const driver = ProviderDriverKind.make("driver" in test ? test.driver : "claudeAgent");
-        const base = records({ cacheExpiresInMs: 2 * MINUTE_MS });
+        const base = records({ cacheExpiresInMs: 2 * MINUTE_MS, usedTokens: test.usedTokens });
         const data: OrchestrationV2ThreadProjection = {
           ...base,
           thread: {
@@ -232,6 +339,9 @@ describe("IdleCompactionService", () => {
             ...thread,
             driver,
             providerInstanceId: selectedInstance,
+            ...(driver === ProviderDriverKind.make("antigravity")
+              ? { contextUsage: { usedTokens: test.usedTokens } }
+              : {}),
           })),
           attempts: [],
           nodes: [],
@@ -294,7 +404,10 @@ describe("IdleCompactionService", () => {
                       [selectedInstance]: {
                         driver,
                         enabled: test.enabled,
-                        config: { idleCompaction: test.override },
+                        config: {
+                          idleCompaction: test.override,
+                          ...("instanceConfig" in test ? test.instanceConfig : {}),
+                        },
                       },
                     },
               projectSettingsOverrides: test.projectDisabled

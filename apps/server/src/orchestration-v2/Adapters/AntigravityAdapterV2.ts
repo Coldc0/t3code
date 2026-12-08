@@ -1,3 +1,5 @@
+import * as ServerSettings from "../../serverSettings.ts";
+import * as Option from "effect/Option";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ProviderDriverKind,
@@ -70,6 +72,30 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+
+// 启动 T3 后端时按分钟配置 AGY 无进展超时，留空或输入无效时使用 3 分钟。
+const configuredIdleTimeoutMinutes = Number(process.env.T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MINUTES);
+const antigravityIdleTimeoutMillis =
+  Number.isInteger(configuredIdleTimeoutMinutes) &&
+  configuredIdleTimeoutMinutes > 0 &&
+  Number.isSafeInteger(configuredIdleTimeoutMinutes * 60_000)
+    ? configuredIdleTimeoutMinutes * 60_000
+    : 180_000;
+
+// 同一轮长任务可能多次恢复后继续推进，默认允许最多 6 次自动续跑。
+const configuredInactivityAutoResumeMaxAttempts = Number(
+  process.env.T3CODE_ANTIGRAVITY_INACTIVITY_AUTO_RESUME_MAX_ATTEMPTS,
+);
+const antigravityInactivityAutoResumeMaxAttempts =
+  process.env.T3CODE_ANTIGRAVITY_INACTIVITY_AUTO_RESUME_MAX_ATTEMPTS !== undefined &&
+  process.env.T3CODE_ANTIGRAVITY_INACTIVITY_AUTO_RESUME_MAX_ATTEMPTS.trim() !== "" &&
+  Number.isInteger(configuredInactivityAutoResumeMaxAttempts) &&
+  configuredInactivityAutoResumeMaxAttempts >= 0
+    ? configuredInactivityAutoResumeMaxAttempts
+    : 6;
+
+const ANTIGRAVITY_INACTIVITY_RESUME_PROMPT =
+  "Continue from where you left off. Resume cleanly without repeating already completed tool calls or edits.";
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -155,6 +181,7 @@ interface AntigravityFlavorServices {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly inactivityRetryLimit?: Effect.Effect<number>;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
@@ -361,7 +388,12 @@ export function makeAntigravityAcpAdapterFlavor(
     requiresSignIn: isAntigravitySignInRequiredError,
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
-    promptInactivityTimeout: "15 minutes",
+    promptInactivityTimeout: antigravityIdleTimeoutMillis,
+    promptInactivityRecovery: {
+      maxAttempts:
+        options.inactivityRetryLimit ?? Effect.succeed(antigravityInactivityAutoResumeMaxAttempts),
+      resumePrompt: ANTIGRAVITY_INACTIVITY_RESUME_PROMPT,
+    },
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
@@ -410,11 +442,23 @@ export function makeAntigravityAcpAdapterFlavor(
 export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(function* (
   options: AntigravityAdapterV2Options,
 ) {
+  const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const services: AntigravityFlavorServices = {
     random: yield* SecureRandom.SecureRandom,
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    ...(Option.isSome(settings)
+      ? {
+          inactivityRetryLimit: settings.value.getSettings.pipe(
+            Effect.map(
+              (value) =>
+                value.antigravityInactivityRetryLimit ?? antigravityInactivityAutoResumeMaxAttempts,
+            ),
+            Effect.orElseSucceed(() => antigravityInactivityAutoResumeMaxAttempts),
+          ),
+        }
+      : {}),
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,
