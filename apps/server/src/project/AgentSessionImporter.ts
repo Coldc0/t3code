@@ -15,6 +15,7 @@ import {
   TurnItemId,
   type AgentSessionImportInput,
   type AgentSessionImportResult,
+  type AgentSessionSelectedImportInput,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -154,8 +155,76 @@ const make = Effect.gen(function* () {
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+  const appendSelectedHistory = Effect.fn("appendSelectedAgentHistory")(function* (
+    threadId: ThreadId,
+    projectId: ProjectId,
+    native: AgentSessionScanner.AgentSessionThread,
+  ) {
+    return yield* threadCommands.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const current = yield* orchestrator.getThreadRecords(threadId, [
+          "messages",
+          "runs",
+          "providerThreads",
+          "turnItems",
+        ]);
+        // 使用同一条原生会话绑定，切换项目或仍有执行中的回合时先等下一轮。
+        if (
+          current.thread.projectId !== projectId ||
+          current.thread.deletedAt !== null ||
+          current.thread.archivedAt !== null ||
+          native.omittedMessageCount > 0 ||
+          current.runs.some(
+            ({ status }) =>
+              status === "queued" ||
+              status === "preparing" ||
+              status === "starting" ||
+              status === "running",
+          ) ||
+          !current.providerThreads.some(
+            ({ driver, nativeThreadRef }) =>
+              (driver === "codex" || driver === "antigravity") &&
+              nativeThreadRef?.nativeId === native.providerSessionId,
+          )
+        )
+          return false;
+        const local = current.messages.filter(
+          ({ role }) => role === "user" || role === "assistant",
+        );
+        if (
+          native.messages.length < local.length ||
+          !local.every(
+            (message, index) =>
+              native.messages[index]?.role === message.role &&
+              native.messages[index]?.text.trim() === message.text.trim(),
+          )
+        )
+          return false;
+        const extra = native.messages.slice(local.length);
+        if (extra.length === 0) return true;
+        if (extra.at(-1)?.role !== "assistant") return false;
+        const firstOrdinal = current.turnItems.reduce(
+          (max, item) => Math.max(max, item.ordinal),
+          0,
+        );
+        yield* eventSink.write({
+          events: extra.flatMap((message, index) =>
+            ImportedHistory.importedMessageEvents({
+              prefix: "incremental-agent-sync",
+              threadId,
+              message,
+              index: firstOrdinal + index,
+            }),
+          ),
+        });
+        return true;
+      }),
+    );
+  });
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
-    input: AgentSessionImportInput,
+    input: AgentSessionImportInput &
+      Partial<Pick<AgentSessionSelectedImportInput, "nativeSessionIds" | "targetThreads">>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
@@ -214,8 +283,15 @@ const make = Effect.gen(function* () {
         ),
       );
     })).flat();
-    const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
+    const selectedNativeSessions =
+      input.nativeSessionIds === undefined ? undefined : new Set(input.nativeSessionIds);
+    const outcomes = scanner.recentThreads(
+      project.workspaceRoot,
+      completedSources,
+      selectedNativeSessions,
+    );
     const importedThreadIds = new Set<ThreadId>();
+    const matchedNativeSessions = new Set<string>();
     let importedCount = 0;
     let skippedCount = 0;
 
@@ -226,11 +302,18 @@ const make = Effect.gen(function* () {
           return;
         }
         const source = outcome.source;
-        const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
-        );
+        if (
+          selectedNativeSessions !== undefined &&
+          (source.provider !== "codex" || !selectedNativeSessions.has(source.providerSessionId))
+        ) {
+          return;
+        }
+        const threadId =
+          input.targetThreads?.[source.providerSessionId] ??
+          ThreadId.make(`import:${source.providerInstanceId}:${source.providerSessionId}`);
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
+          matchedNativeSessions.add(source.providerSessionId);
           return;
         }
         if (outcome._tag === "Duplicate") {
@@ -242,6 +325,11 @@ const make = Effect.gen(function* () {
 
         const imported = yield* Effect.gen(function* () {
           const thread = outcome.thread;
+          if (input.targetThreads?.[source.providerSessionId] !== undefined) {
+            const appended = yield* appendSelectedHistory(threadId, input.projectId, thread);
+            if (appended) matchedNativeSessions.add(source.providerSessionId);
+            return appended ? null : false;
+          }
           if (
             thread.source === "claudeAgent" &&
             !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
@@ -274,6 +362,10 @@ const make = Effect.gen(function* () {
           );
           const existing = yield* Effect.option(orchestrator.getThreadRecords(threadId, []));
           if (Option.isSome(existing)) {
+            // 后台同步不重新创建用户已删除的会话。
+            if (selectedNativeSessions !== undefined && existing.value.thread.deletedAt !== null) {
+              return false;
+            }
             if (existing.value.thread.projectId !== input.projectId) {
               return yield* new AgentSessionThreadProjectConflictError({
                 threadId,
@@ -478,6 +570,7 @@ const make = Effect.gen(function* () {
         );
         if (imported === true) {
           importedThreadIds.add(threadId);
+          matchedNativeSessions.add(source.providerSessionId);
           importedCount += 1;
         } else if (imported === false) {
           skippedCount += 1;
@@ -485,7 +578,15 @@ const make = Effect.gen(function* () {
       }),
     );
 
-    return { importedCount, skippedCount } satisfies AgentSessionImportResult;
+    return {
+      importedCount,
+      skippedCount,
+      ...(selectedNativeSessions === undefined
+        ? {}
+        : {
+            matchedNativeSessionIds: [...matchedNativeSessions],
+          }),
+    } satisfies AgentSessionImportResult;
   });
 
   /**

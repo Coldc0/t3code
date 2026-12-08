@@ -250,6 +250,7 @@ export class AgentSessionScanner extends Context.Service<
     readonly recentThreads: (
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
+      selectedCodexSessions?: ReadonlySet<string>,
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
   }
 >()("t3/project/AgentSessionScanner") {}
@@ -1731,7 +1732,12 @@ export const make = Effect.gen(function* () {
   });
 
   const discoverCodexTranscripts = Effect.fn("AgentSessionScanner.discoverCodexTranscripts")(
-    function* (homePath: string, providerInstanceId: ProviderInstanceId, operationBudget: number) {
+    function* (
+      homePath: string,
+      providerInstanceId: ProviderInstanceId,
+      operationBudget: number,
+      selectedCodexSessions?: ReadonlySet<string>,
+    ) {
       const sessionsDir = path.join(homePath, "sessions");
 
       const transcripts: Array<TranscriptCandidate> = [];
@@ -1769,6 +1775,13 @@ export const make = Effect.gen(function* () {
               if (
                 !entry.startsWith("rollout-") ||
                 !(entry.endsWith(".jsonl") || isCompressedTranscript(entry))
+              ) {
+                continue;
+              }
+              // 增量同步按 Codex 原生 ID 读取，只检查指定会话的记录文件。
+              if (
+                selectedCodexSessions !== undefined &&
+                !selectedCodexSessions.has(CODEX_ROLLOUT_ID_PATTERN.exec(entry)?.[1] ?? "")
               ) {
                 continue;
               }
@@ -1925,7 +1938,9 @@ export const make = Effect.gen(function* () {
     }));
   });
 
-  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
+  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* (
+    selectedCodexSessions?: ReadonlySet<string>,
+  ) {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
     );
@@ -1951,6 +1966,7 @@ export const make = Effect.gen(function* () {
     let metadataTruncated = false;
 
     for (const source of ["claudeAgent", "codex", "pi"] as const) {
+      if (selectedCodexSessions !== undefined && source !== "codex") continue;
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
@@ -2045,7 +2061,12 @@ export const make = Effect.gen(function* () {
         discovered.push(
           operationBudget === 0
             ? { transcripts: [], truncated: true, operationsUsed: 0 }
-            : yield* discover(home.homePath, home.providerInstanceId, operationBudget),
+            : yield* discover(
+                home.homePath,
+                home.providerInstanceId,
+                operationBudget,
+                selectedCodexSessions,
+              ),
         );
       }
       // Budget that small homes left unused goes to the homes that ran out, which rescan with it.
@@ -2061,7 +2082,12 @@ export const make = Effect.gen(function* () {
           const home = homes[index]!;
           const before = discovered[index]!.operationsUsed;
           const extra = Math.ceil(unused / (starved.length - position));
-          const result = yield* discover(home.homePath, home.providerInstanceId, before + extra);
+          const result = yield* discover(
+            home.homePath,
+            home.providerInstanceId,
+            before + extra,
+            selectedCodexSessions,
+          );
           discovered[index] = result;
           unused -= result.operationsUsed - before;
         }
@@ -2203,6 +2229,7 @@ export const make = Effect.gen(function* () {
   const prepareRecentThreads = Effect.fn("AgentSessionScanner.prepareRecentThreads")(function* (
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
+    selectedCodexSessions?: ReadonlySet<string>,
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
@@ -2214,10 +2241,16 @@ export const make = Effect.gen(function* () {
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
 
     // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
-    if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
+    if (
+      selectedCodexSessions === undefined &&
+      (cachedCandidates === null || cachedCandidates.metadataTruncated)
+    ) {
       cachedCandidates = yield* collectCandidates();
     }
-    const { candidates } = cachedCandidates;
+    const { candidates } =
+      selectedCodexSessions === undefined && cachedCandidates !== null
+        ? cachedCandidates
+        : yield* collectCandidates(selectedCodexSessions);
 
     // The scan counts a linked worktree's sessions toward its main checkout, so import them with it.
     const candidateDirectories = candidates.flatMap((candidate) => {
@@ -2531,7 +2564,8 @@ export const make = Effect.gen(function* () {
   const recentThreads: AgentSessionScanner["Service"]["recentThreads"] = (
     workspaceRoot,
     completedSources = [],
-  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
+    selectedCodexSessions,
+  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources, selectedCodexSessions));
 
   return AgentSessionScanner.of({ scan, recentThreads });
 });
