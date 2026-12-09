@@ -7,7 +7,7 @@ const base = process.env.T3CODE_HOME || NodeOS.homedir() + "/.t3";
 let cache,
   fetched = 0;
 // 通过 T3 自己的只读接口获取当前实例的额度，避免混用终端里的另一账号。
-export async function quota(provider, model) {
+export async function quota(provider, model, driver) {
   if (Date.now() - fetched > 60000) {
     fetched = Date.now();
     try {
@@ -17,28 +17,26 @@ export async function quota(provider, model) {
     }
   }
   const usage = cache?.find((p) => p.instanceId === provider)?.usageLimits;
-  if (!usage || usage.unavailable || usage.needsUsageAccess) return "额度 未上报";
-  const group = /^gemini/i.test(model) ? "gemini" : /claude|gpt/i.test(model) ? "3p" : null;
-  const windows = usage.windows.filter(
-    (w) =>
-      (!w.modelIds?.length || w.modelIds.includes(model)) &&
-      (provider !== "antigravity" || !/^(gemini|3p)-/.test(w.id) || w.id.startsWith(group + "-")),
-  );
-  const values = windows.map(
-    (w) =>
-      (w.kind === "weekly" ? "周" : w.windowDurationMins === 300 ? "5h" : w.label) +
-      " " +
-      Math.round(100 - w.usedPercent) +
-      "%",
-  );
-  const at = new Date(usage.checkedAt);
-  return values.length
-    ? "剩余 " +
-        values.join(" · ") +
-        "（" +
-        at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) +
-        "）"
-    : "额度 未上报";
+  if (!usage || usage.unavailable || usage.needsUsageAccess) return null;
+  const group = /gemini/i.test(model) ? "gemini" : /claude|gpt/i.test(model) ? "3p" : null;
+  const windows = usage.windows
+    .filter((window) => {
+      if (window.modelIds?.length) return window.modelIds.includes(model);
+      return (
+        driver !== "antigravity" ||
+        group === null ||
+        !/^(gemini|3p)-/.test(window.id) ||
+        window.id.startsWith(group + "-")
+      );
+    })
+    .map((window) => ({
+      label: window.label,
+      kind: window.kind,
+      durationMinutes: window.windowDurationMins,
+      remainingPercent: Math.round(100 - window.usedPercent),
+      resetsAt: window.resetsAt,
+    }));
+  return { checkedAt: usage.checkedAt, windows };
 }
 async function snapshot() {
   const { origin } = JSON.parse(

@@ -68,6 +68,8 @@ function agSpeed(native) {
           output > 0 && streaming >= 0.05 && (streaming >= 0.45 || output >= 12)
             ? output / streaming
             : null,
+        outputTokens: output,
+        seconds: streaming,
       };
     }
     return {};
@@ -140,6 +142,8 @@ async function codexSpeed(native, turn) {
           first,
           rate: seconds > 0 && tokens > 0 ? tokens / seconds : null,
           average: true,
+          outputTokens: tokens,
+          seconds,
         };
         cachedKey = key;
         return cachedSpeed;
@@ -189,23 +193,17 @@ export async function metrics(environment, id) {
       /* 源端暂未落盘时保留未上报状态。 */
     }
     const usage = data.contextUsage || turnData.tokenUsage;
-    const fmt = (n) =>
-      Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(n);
-    const limits = await quota(
-      thread.provider_instance_id || driver,
-      shell.modelSelection?.model || "",
-    );
+    const model = shell.modelSelection?.model || "";
+    const limits = await quota(thread.provider_instance_id || driver, model, driver);
     return {
+      model,
       speed: speed.rate,
       first: speed.first,
       average: speed.average,
-      context:
-        Number.isFinite(usage?.usedTokens) && usage.maxTokens > 0
-          ? Math.round((100 * usage.usedTokens) / usage.maxTokens)
-          : null,
-      tokens: Number.isFinite(usage?.usedTokens)
-        ? fmt(usage.usedTokens) + (usage.maxTokens > 0 ? " / " + fmt(usage.maxTokens) : "")
-        : "未上报",
+      outputTokens: speed.outputTokens,
+      seconds: speed.seconds,
+      contextUsed: usage?.usedTokens,
+      contextLimit: usage?.maxTokens,
       limits,
     };
   } finally {
