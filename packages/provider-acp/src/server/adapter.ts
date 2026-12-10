@@ -830,6 +830,19 @@ export interface AcpAdapterV2Flavor {
     readonly maxAttempts: Effect.Effect<number>;
     readonly resumePrompt: string;
   };
+  /**
+   * Automatically sends a same-turn follow-up prompt when the agent ends a turn with an
+   * unfinished progress narration (no tool call emitted) instead of completing the work.
+   */
+  readonly prematureEndTurnRecovery?: {
+    readonly maxAttempts: Effect.Effect<number>;
+    readonly shouldRecover: (params: {
+      readonly lastAssistantText: string;
+      readonly hasIncompletePlan: boolean;
+      readonly interactionMode: ProviderAdapter.ProviderAdapterV2TurnInput["runtimePolicy"]["interactionMode"];
+    }) => boolean;
+    readonly resumePrompt: string;
+  };
   /** Grok can retain task_already_running until process exit. */
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** Prompt failures after which the agent process keeps failing until replaced. */
@@ -2150,6 +2163,7 @@ interface ActiveAcpTurn {
   lastProgressAt: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
   inactivityRecoveryAttempts: number;
+  prematureEndTurnRecoveryAttempts: number;
   inactivityRecoveryStop?: Deferred.Deferred<void>;
   inactivityOutcomeCheck: AcpPromptOutcomeCheck | undefined;
   /** The outcome check of the turn's first prompt, which later prompt-steers build on. */
@@ -10775,6 +10789,103 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
+        const maybeRecoverPrematureEndTurn = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          generation: number,
+          status: "completed" | "interrupted" | "failed" | "cancelled",
+          isCompact: boolean,
+        ): Effect.fn.Return<boolean> {
+          const prematureRecovery = flavor.prematureEndTurnRecovery;
+          if (
+            prematureRecovery === undefined ||
+            status !== "completed" ||
+            context.interrupted ||
+            context.finalized ||
+            isCompact ||
+            isCompactionMessage(context.input.message) ||
+            isCompactCommand(context.input.message)
+          ) {
+            return false;
+          }
+          const maxAttempts = yield* prematureRecovery.maxAttempts;
+          if (context.prematureEndTurnRecoveryAttempts >= maxAttempts) {
+            return false;
+          }
+          const lastAssistantText = lastAssistantReply(context)?.text ?? "";
+          const sessionPlans = plansBySessionId.get(context.nativeThreadId);
+          const hasIncompletePlan = [
+            ...context.plans.values(),
+            ...(sessionPlans ? sessionPlans.values() : []),
+          ].some(
+            (entry) =>
+              entry.latest !== null &&
+              entry.latest.status !== "superseded" &&
+              entry.latest.kind === "todo_list" &&
+              entry.latest.steps.some(
+                (step) => step.status === "running" || step.status === "pending",
+              ),
+          );
+          if (
+            !prematureRecovery.shouldRecover({
+              lastAssistantText,
+              hasIncompletePlan,
+              interactionMode: context.input.runtimePolicy.interactionMode,
+            })
+          ) {
+            return false;
+          }
+          context.prematureEndTurnRecoveryAttempts += 1;
+          yield* Effect.logWarning("orchestration-v2.acp-premature-end-turn-recovering", {
+            driver,
+            providerSessionId: context.nativeThreadId,
+            providerTurnId: context.providerTurnId,
+            attempt: context.prematureEndTurnRecoveryAttempts,
+            maxAttempts,
+            hasIncompletePlan,
+            lastAssistantPreview: lastAssistantText.trim().slice(0, 120),
+          });
+          yield* reportProviderRetry({
+            sessionId: context.nativeThreadId,
+            failure: makeProviderFailure({
+              class: "provider_error",
+              code: "PREMATURE_END_TURN_NARRATION",
+              retryable: true,
+              message: `${flavor.runtimeHarness ?? driver} ended the turn after a progress narration without invoking a tool; continuing automatically.`,
+            }),
+          });
+          yield* closeTextStreams(context);
+          context.promptSettled = false;
+          context.promptSettledStatus = null;
+          context.replyOpen = false;
+          context.backgroundFinalizeGeneration += 1;
+          yield* steerWithPrompt(
+            {
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              providerThread: context.input.providerThread,
+              providerTurnId: context.providerTurnId,
+              message: {
+                ...context.input.message,
+                text: prematureRecovery.resumePrompt,
+                attachments: [],
+              },
+            },
+            false,
+          ).pipe(
+            Effect.catchCause(() =>
+              runRuntimeCallbackAtGeneration(
+                generation,
+                Effect.gen(function* () {
+                  if (context.finalized || context.interrupted) return;
+                  yield* finalizeTurn(context, "completed");
+                }),
+              ),
+            ),
+            Effect.forkIn(sessionScope),
+          );
+          return true;
+        });
+
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
@@ -10803,6 +10914,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return;
             }
             const status = context.promptSettledStatus ?? "completed";
+            const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
+            if (yield* maybeRecoverPrematureEndTurn(context, runtimeGeneration, status, false)) {
+              return;
+            }
             yield* finalizeTurn(context, status);
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
@@ -11666,6 +11781,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                     return;
                   }
+                  if (
+                    yield* maybeRecoverPrematureEndTurn(
+                      context,
+                      settle.generation,
+                      status,
+                      settle.compactSession !== undefined,
+                    )
+                  ) {
+                    return;
+                  }
                   yield* finalizeTurn(context, status);
                 }),
               ).pipe(
@@ -11950,6 +12075,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               lastProgressAt: 0,
               inactivityWatchdog: undefined,
               inactivityRecoveryAttempts: 0,
+              prematureEndTurnRecoveryAttempts: 0,
               inactivityOutcomeCheck: undefined,
               turnOutcomeCheck: undefined,
               steerBoundary: flavor.promptSteerBoundary?.(),

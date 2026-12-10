@@ -68,6 +68,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   type AntigravityAdapterV2Options,
   type AntigravityAdapterV2RuntimeInput,
+  isAntigravityPrematureNarrationEndTurn,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
@@ -4684,6 +4685,212 @@ describe("AntigravityAdapterV2 command exits", () => {
       assert.equal(item?.status, "failed");
       assert.equal(item?.type === "command_execution" ? item.exitCode : undefined, 1);
 
+      const terminal = events.findLast((event) => event.type === "turn.terminal");
+      assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 premature narration end-turn recovery", () => {
+  it("detects short unfinished narration replies while excluding questions, blockers, and final summaries", () => {
+    for (const narration of [
+      "正在修改批次 1 后半部分：修复 UAC 客户端连接池泄漏为单例热刷新、加固 PA 公告/受众适配器。",
+      "刚才后端服务重启导致在批次 1 后半部分中断了，前 5 个文件已经保存，现在立刻接着继续完成批次 1 剩余修改及后续批次。",
+      "正在继续完成批次 1 后半部分：修改 UAC 单例复用、公告/受众适配器加固与多地域配置补齐。",
+      "正在实现 `antigravityCloudCodeProxy.ts` 的 macOS 系统代理自动回退与配套单元测试。",
+      "Now implementing the macOS system proxy fallback and unit tests.",
+      "I'll now apply the edits to antigravityCloudCodeProxy.ts.",
+    ]) {
+      assert.isTrue(
+        isAntigravityPrematureNarrationEndTurn({
+          lastAssistantText: narration,
+          hasIncompletePlan: true,
+          interactionMode: "default",
+        }),
+        `expected premature narration: ${narration}`,
+      );
+    }
+
+    for (const normalReply of [
+      "",
+      "已完成全部修改并通过测试。",
+      "已修复该问题并推送到 GitHub。",
+      "正在修改前请确认：是否需要保留旧配置？",
+      "正在执行构建时报错，无法继续。",
+      "正在处理中，需要你先提供 Token。",
+      "第一行总结\n正在补充第二行细节",
+      "```ts\nconst x = 1;\n```",
+    ]) {
+      assert.isFalse(
+        isAntigravityPrematureNarrationEndTurn({
+          lastAssistantText: normalReply,
+          hasIncompletePlan: true,
+          interactionMode: "default",
+        }),
+        `expected normal reply: ${normalReply}`,
+      );
+    }
+
+    assert.isFalse(
+      isAntigravityPrematureNarrationEndTurn({
+        lastAssistantText: "正在修改批次 1 后半部分。",
+        hasIncompletePlan: true,
+        interactionMode: "plan",
+      }),
+    );
+  });
+
+  it.effect("auto-continues in the same turn when the agent stops after a progress narration", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      const instanceId = ProviderInstanceId.make("antigravity-premature-narration");
+      const threadId = ThreadId.make("thread-antigravity-premature-narration");
+      let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const promptsSeen: Array<string> = [];
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(SecureRandom.SecureRandom, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdate = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: (request) =>
+                Effect.gen(function* () {
+                  const text = request.prompt
+                    .filter((block) => block.type === "text")
+                    .map((block) => block.text)
+                    .join("\n");
+                  promptsSeen.push(text);
+                  const send = (update: EffectAcpSchema.SessionUpdate) =>
+                    sessionUpdate === undefined
+                      ? Effect.die("the adapter must handle session updates")
+                      : sessionUpdate(
+                          normalizeAntigravitySessionUpdate({
+                            sessionId: "mock-session-1",
+                            update,
+                          }),
+                        );
+                  if (promptsSeen.length === 1) {
+                    yield* send({
+                      sessionUpdate: "agent_message_chunk",
+                      content: {
+                        type: "text",
+                        text: "正在修改批次 1 后半部分：修复 UAC 单例复用与多地域配置。",
+                      },
+                    });
+                    yield* send({
+                      sessionUpdate: "usage_update",
+                      used: 1200,
+                      size: 200000,
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }
+                  yield* send({
+                    sessionUpdate: "agent_message_chunk",
+                    content: {
+                      type: "text",
+                      text: "已完成全部修改并通过单元测试。",
+                    },
+                  });
+                  yield* send({
+                    sessionUpdate: "usage_update",
+                    used: 1800,
+                    size: 200000,
+                  });
+                  return { stopReason: "end_turn" as const };
+                }),
+            })),
+          ),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-premature"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* session.startTurn({
+        appThread: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project-antigravity-premature"),
+          title: "Antigravity premature narration",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+        threadId,
+        runId: RunId.make("run-antigravity-premature"),
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make("attempt-antigravity-premature"),
+        rootNodeId: NodeId.make("node-antigravity-premature"),
+        providerThread,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("message-antigravity-premature"),
+          text: "请完成批次 1 的剩余修改",
+          attachments: [],
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = Array.from(
+        yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        ),
+      );
+      assert.equal(promptsSeen.length, 2);
+      assert.include(promptsSeen[1] ?? "", "Do NOT output any narration");
       const terminal = events.findLast((event) => event.type === "turn.terminal");
       assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
     }).pipe(Effect.provide(layerSession)),

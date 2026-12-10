@@ -97,6 +97,48 @@ const antigravityInactivityAutoResumeMaxAttempts =
 const ANTIGRAVITY_INACTIVITY_RESUME_PROMPT =
   "Continue from where you left off. Resume cleanly without repeating already completed tool calls or edits.";
 
+// 模型只输出一句“正在修改…”过渡播报就漏发 tool_calls 早停时，同一回合最多自动补推 2 次。
+const configuredPrematureEndTurnMaxAttempts = Number(
+  process.env.T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS,
+);
+const antigravityPrematureEndTurnMaxAttempts =
+  process.env.T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS !== undefined &&
+  process.env.T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS.trim() !== "" &&
+  Number.isInteger(configuredPrematureEndTurnMaxAttempts) &&
+  configuredPrematureEndTurnMaxAttempts >= 0
+    ? configuredPrematureEndTurnMaxAttempts
+    : 2;
+
+const ANTIGRAVITY_PREMATURE_END_TURN_RESUME_PROMPT =
+  "You emitted a progress narration without invoking any tool calls, which ended the turn early. Do NOT output any narration or status text, immediately invoke the next required tool call to continue and complete the task.";
+
+const PREMATURE_NARRATION_MAX_LENGTH = 240;
+const PREMATURE_NARRATION_EXCLUDE_PATTERN =
+  /[?？]|请确认|请选择|是否需要|是否继续|需要你|请提供|请授权|请手动|请先|告诉我|受阻|阻塞|无法继续|已停止|已取消|已放弃|报错|失败|blocked|confirm|please\b|cannot proceed|failed\b/i;
+const PREMATURE_NARRATION_COMPLETED_PREFIX =
+  /^(?:已全部|已经全部|全部完成|已完成|都已完成|已修复|已解决|已更新|已推送|已提交|完成|done\b|completed\b|finished\b)/i;
+const PREMATURE_NARRATION_ACTION_PATTERN =
+  /^(?:正在|现在(?:立刻|马上|开始|继续|先)?(?:继续|接着|开始|修改|写入|实现|执行|运行|检查|读取|排查|更新|补齐|提交|推送|验证|处理|构建|测试)|接下来(?:会|将|先|继续|开始)?|下面(?:开始|继续)|即将|马上(?:开始|继续)|先(?:去|来)?(?:修改|实现|检查|读取|运行|排查|验证)|now\s+(?:implementing|editing|updating|applying|running|checking|writing|continuing|fixing|verifying|building|testing)\b|i(?:'ll| will| am|'m)\s+(?:now\s+)?(?:implement|edit|update|apply|run|check|write|continue|fix|verify|build|test|proceed)\b|let me\s+(?:now\s+)?(?:implement|edit|update|apply|run|check|write|continue|fix|verify|build|test)\b|continuing\s+(?:with|to)\b|proceeding\s+(?:with|to)\b)/i;
+const PREMATURE_NARRATION_INLINE_ACTION_PATTERN =
+  /(?:现在立刻接着|立刻接着继续|马上接着继续|现在开始(?:修改|写入|实现|执行|继续|补齐|修复)|正在(?:修改|写入|实现|执行|运行|继续|处理|补齐|排查|检查|构建|测试|提交|推送))/;
+
+export function isAntigravityPrematureNarrationEndTurn(params: {
+  readonly lastAssistantText: string;
+  readonly hasIncompletePlan: boolean;
+  readonly interactionMode: string;
+}): boolean {
+  if (params.interactionMode === "plan") return false;
+  const trimmed = params.lastAssistantText.trim();
+  if (trimmed.length === 0 || trimmed.length > PREMATURE_NARRATION_MAX_LENGTH) return false;
+  if (trimmed.includes("\n") || trimmed.includes("```")) return false;
+  if (PREMATURE_NARRATION_EXCLUDE_PATTERN.test(trimmed)) return false;
+  if (PREMATURE_NARRATION_COMPLETED_PREFIX.test(trimmed)) return false;
+  return (
+    PREMATURE_NARRATION_ACTION_PATTERN.test(trimmed) ||
+    PREMATURE_NARRATION_INLINE_ACTION_PATTERN.test(trimmed)
+  );
+}
+
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
   sessions: {
@@ -393,6 +435,11 @@ export function makeAntigravityAcpAdapterFlavor(
       maxAttempts:
         options.inactivityRetryLimit ?? Effect.succeed(antigravityInactivityAutoResumeMaxAttempts),
       resumePrompt: ANTIGRAVITY_INACTIVITY_RESUME_PROMPT,
+    },
+    prematureEndTurnRecovery: {
+      maxAttempts: Effect.succeed(antigravityPrematureEndTurnMaxAttempts),
+      shouldRecover: isAntigravityPrematureNarrationEndTurn,
+      resumePrompt: ANTIGRAVITY_PREMATURE_END_TURN_RESUME_PROMPT,
     },
     reportsPerTurnPromptUsage: true,
     geminiPromptUsage: true,
