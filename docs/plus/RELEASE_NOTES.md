@@ -9,7 +9,7 @@
 ### 本次新增与修复
 
 - **Antigravity Cloud Code 内嵌 HTTP/2 PING 保活代理**
-  - 为 `oauth-personal` 下的 `agy acp` 注入纯 Node.js 本地 HTTP/1.1 → 上游 HTTPS HTTP/2（`ALPN: h2`）转发器，每 10s 发送 `HTTP/2 PING`（15s 超时重建、空闲 120s 自动回收），绕开 `agy` CLI 禁用 HTTP/2 导致长思考在代理侧 ~60s 断流的问题。
+  - 为 `oauth-personal` 下的 `agy acp` 注入纯 Node.js 本地 HTTP/1.1 → 上游 HTTPS HTTP/2（`ALPN: h2`）转发器，每 10s 发送 `HTTP/2 PING`（15s 单次超时、连续 2 次失败再熔断重建且活跃入站不误杀、空闲 120s 自动回收、502 透出底层错误明细），绕开 `agy` CLI 禁用 HTTP/2 导致长思考在代理侧 ~60s 断流的问题。
   - 完整支持直连、`NO_PROXY`（含 IPv4 CIDR 与 `*.domain` 通配符）、无环境变量时自动回退读取 macOS 系统代理（`scutil --proxy`，遵循 `ExceptionsList` 与回环绕过并在新建会话时动态刷新）、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h 代理认证、`SSL_CERT_FILE`、`GOAWAY` 优雅切换与 SSE 背压/取消透传；可通过 `T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY=0` 关闭。
 - **Antigravity 半路过渡播报早停自动续跑**
   - 当模型仅输出短过渡句（如“正在修改…”）却漏发 `tool_calls` 导致提前 `end_turn` 时，服务端自动在同一 turn 内补推继续执行（默认最多 2 次，可通过 `T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS` 配置，自动排除 `plan` 模式、提问、报错与正常完成总结）。

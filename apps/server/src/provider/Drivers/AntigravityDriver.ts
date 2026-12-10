@@ -450,11 +450,35 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    const runProxyLog = Effect.runForkWith(yield* Effect.context<never>());
     const cloudCodeProxy =
       auth.authMethod === "oauth-personal" && isAntigravityCloudCodeProxyEnabled(processEnvironment)
         ? yield* acquireAntigravityCloudCodeProxy({
             env: processEnvironment,
             platform: hostPlatform,
+            onPingFailure: (event) => {
+              runProxyLog(
+                Effect.logWarning("Antigravity Cloud Code HTTP/2 PING failed.", {
+                  driver: DRIVER,
+                  instanceId,
+                  consecutiveFailures: event.consecutiveFailures,
+                  maxFailures: event.maxFailures,
+                  tripped: event.tripped,
+                  reason: event.reason,
+                }),
+              );
+            },
+            onUpstreamError: (event) => {
+              runProxyLog(
+                Effect.logWarning("Antigravity Cloud Code HTTP/2 upstream request failed.", {
+                  driver: DRIVER,
+                  instanceId,
+                  stage: event.stage,
+                  headersSent: event.headersSent,
+                  detail: event.detail,
+                }),
+              );
+            },
           }).pipe(
             Effect.tap((proxy) =>
               Effect.logInfo(ANTIGRAVITY_CLOUD_CODE_PROXY_MARKER, {

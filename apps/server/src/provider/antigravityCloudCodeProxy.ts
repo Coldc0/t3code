@@ -15,12 +15,14 @@ export const ANTIGRAVITY_CLOUD_CODE_PROXY_MARKER = "antigravity-cloudcode-h2-pro
 
 const DEFAULT_PING_INTERVAL_MS = 10_000;
 const DEFAULT_PING_TIMEOUT_MS = 15_000;
+const DEFAULT_PING_MAX_FAILURES = 2;
 const DEFAULT_IDLE_CLOSE_MS = 120_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
 const SERVER_KEEP_ALIVE_TIMEOUT_MS = 60_000;
 const SOCKET_TCP_KEEPALIVE_DELAY_MS = 30_000;
 const SYSTEM_PROXY_COMMAND_TIMEOUT_MS = 1_500;
 const SYSTEM_PROXY_CACHE_TTL_MS = 5_000;
+const MAX_ERROR_DETAIL_LENGTH = 240;
 
 const DISABLED_ENV_VALUES = new Set(["0", "false", "off", "no"]);
 
@@ -54,6 +56,19 @@ export interface MacOsSystemProxyConfig {
   readonly excludeSimpleHostnames?: boolean;
 }
 
+export interface AntigravityCloudCodeProxyPingFailureEvent {
+  readonly consecutiveFailures: number;
+  readonly maxFailures: number;
+  readonly reason: string;
+  readonly tripped: boolean;
+}
+
+export interface AntigravityCloudCodeProxyUpstreamErrorEvent {
+  readonly stage: "connect" | "stream";
+  readonly detail: string;
+  readonly headersSent: boolean;
+}
+
 export interface AntigravityCloudCodeProxyOptions {
   readonly upstreamUrl?: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -64,10 +79,13 @@ export interface AntigravityCloudCodeProxyOptions {
     | undefined;
   readonly pingIntervalMs?: number;
   readonly pingTimeoutMs?: number;
+  readonly pingMaxFailures?: number;
   readonly idleCloseMs?: number;
   readonly connectTimeoutMs?: number;
   readonly tlsRejectUnauthorized?: boolean;
   readonly onPingAck?: (durationMs: number) => void;
+  readonly onPingFailure?: (event: AntigravityCloudCodeProxyPingFailureEvent) => void;
+  readonly onUpstreamError?: (event: AntigravityCloudCodeProxyUpstreamErrorEvent) => void;
   readonly onGoaway?: () => void;
 }
 
@@ -82,6 +100,9 @@ interface ManagedH2Session {
   readonly session: NodeHttp2.ClientHttp2Session;
   activeStreams: number;
   lastActivityAt: number;
+  lastInboundAt: number;
+  consecutivePingFailures: number;
+  pingAttemptSeq: number;
   pingInFlight: boolean;
   retired: boolean;
   keepaliveTimer: ReturnType<typeof setInterval> | undefined;
@@ -382,9 +403,10 @@ export async function readMacOsSystemProxy(options?: {
     return undefined;
   }
   const timeoutMs = options?.timeoutMs ?? SYSTEM_PROXY_COMMAND_TIMEOUT_MS;
+  const scutilPath = NodeFS.existsSync("/usr/sbin/scutil") ? "/usr/sbin/scutil" : "scutil";
   return await new Promise<MacOsSystemProxyConfig | undefined>((resolve) => {
     NodeChildProcess.execFile(
-      "scutil",
+      scutilPath,
       ["--proxy"],
       { timeout: timeoutMs, windowsHide: true, encoding: "utf8" },
       (error, stdout) => {
@@ -478,6 +500,30 @@ function formatProxyLabel(proxyUrl: URL | undefined): string | undefined {
   if (!proxyUrl) return undefined;
   const port = proxyUrl.port || defaultPortForProtocol(proxyUrl.protocol);
   return `${proxyUrl.protocol}//${proxyUrl.hostname}${port ? `:${port}` : ""}`;
+}
+
+export function formatUpstreamErrorDetail(err: unknown): string {
+  const errorObj =
+    err && typeof err === "object" ? (err as { code?: unknown; message?: unknown }) : undefined;
+  const rawCode = typeof errorObj?.code === "string" ? errorObj.code.trim() : "";
+  const rawMessage =
+    typeof errorObj?.message === "string" ? errorObj.message : typeof err === "string" ? err : "";
+  const sanitizedMessage = rawMessage
+    .replaceAll(/\b((?:https?|socks5h?|socks):\/\/)[^/\s@]+@/gi, "$1***@")
+    .replaceAll(/\s+/g, " ")
+    .trim();
+
+  let combined = sanitizedMessage;
+  if (rawCode && !sanitizedMessage.includes(rawCode)) {
+    combined = sanitizedMessage ? `${rawCode}: ${sanitizedMessage}` : rawCode;
+  }
+  if (!combined) {
+    return "";
+  }
+  if (combined.length > MAX_ERROR_DETAIL_LENGTH) {
+    return `${combined.slice(0, MAX_ERROR_DETAIL_LENGTH - 3)}...`;
+  }
+  return combined;
 }
 
 async function connectTlsOverSocket(options: {
@@ -948,6 +994,11 @@ export async function startAntigravityCloudCodeProxy(
     env.T3CODE_ANTIGRAVITY_H2_PING_TIMEOUT_MS,
     DEFAULT_PING_TIMEOUT_MS,
   );
+  const pingMaxFailures = parsePositiveIntOption(
+    options.pingMaxFailures,
+    env.T3CODE_ANTIGRAVITY_H2_PING_MAX_FAILURES,
+    DEFAULT_PING_MAX_FAILURES,
+  );
   const idleCloseMs = parsePositiveIntOption(options.idleCloseMs, undefined, DEFAULT_IDLE_CLOSE_MS);
   const connectTimeoutMs = parsePositiveIntOption(
     options.connectTimeoutMs,
@@ -1018,10 +1069,14 @@ export async function startAntigravityCloudCodeProxy(
     });
     client.setTimeout(0);
 
+    const connectedAt = Date.now();
     const managed: ManagedH2Session = {
       session: client,
       activeStreams: 0,
-      lastActivityAt: Date.now(),
+      lastActivityAt: connectedAt,
+      lastInboundAt: connectedAt,
+      consecutivePingFailures: 0,
+      pingAttemptSeq: 0,
       pingInFlight: false,
       retired: false,
       keepaliveTimer: undefined,
@@ -1100,38 +1155,100 @@ export async function startAntigravityCloudCodeProxy(
         return;
       }
 
+      const attemptSeq = ++managed.pingAttemptSeq;
+      const pingStartedAt = Date.now();
+      let pingSettled = false;
       managed.pingInFlight = true;
-      managed.pingTimeoutTimer = setTimeout(() => {
-        managed.pingTimeoutTimer = undefined;
-        managed.pingInFlight = false;
-        destroyManagedSession(managed, new Error("HTTP/2 PING timeout"));
+      const timeoutTimer = setTimeout(() => {
+        if (pingSettled) return;
+        pingSettled = true;
+        if (managed.pingTimeoutTimer === timeoutTimer) {
+          managed.pingTimeoutTimer = undefined;
+        }
+        if (managed.pingAttemptSeq === attemptSeq) {
+          managed.pingInFlight = false;
+        }
+        if (closed || managed.retired || client.closed || client.destroyed) {
+          return;
+        }
+        if (managed.lastInboundAt > pingStartedAt) {
+          managed.consecutivePingFailures = 0;
+          return;
+        }
+        managed.consecutivePingFailures += 1;
+        const tripped = managed.consecutivePingFailures >= pingMaxFailures;
+        const reason = tripped
+          ? `HTTP/2 PING timeout after ${managed.consecutivePingFailures} consecutive failures (${pingTimeoutMs}ms)`
+          : `HTTP/2 PING timeout (${managed.consecutivePingFailures}/${pingMaxFailures}, ${pingTimeoutMs}ms)`;
+        options.onPingFailure?.({
+          consecutiveFailures: managed.consecutivePingFailures,
+          maxFailures: pingMaxFailures,
+          reason,
+          tripped,
+        });
+        if (tripped) {
+          destroyManagedSession(managed, new Error(reason));
+        }
       }, pingTimeoutMs);
-      managed.pingTimeoutTimer.unref?.();
+      timeoutTimer.unref?.();
+      managed.pingTimeoutTimer = timeoutTimer;
 
       let dispatched = false;
       try {
         dispatched = client.ping((err, durationMs) => {
-          if (managed.pingTimeoutTimer) {
-            clearTimeout(managed.pingTimeoutTimer);
+          if (pingSettled) {
+            if (!err && !closed && !managed.retired && !client.closed && !client.destroyed) {
+              managed.consecutivePingFailures = 0;
+              managed.lastInboundAt = Date.now();
+              options.onPingAck?.(durationMs);
+            }
+            return;
+          }
+          pingSettled = true;
+          clearTimeout(timeoutTimer);
+          if (managed.pingTimeoutTimer === timeoutTimer) {
             managed.pingTimeoutTimer = undefined;
           }
-          managed.pingInFlight = false;
+          if (managed.pingAttemptSeq === attemptSeq) {
+            managed.pingInFlight = false;
+          }
           if (err) {
             if (!closed && !client.closed && !client.destroyed) {
+              const reason = formatUpstreamErrorDetail(err) || "HTTP/2 PING failed";
+              managed.consecutivePingFailures += 1;
+              options.onPingFailure?.({
+                consecutiveFailures: managed.consecutivePingFailures,
+                maxFailures: pingMaxFailures,
+                reason,
+                tripped: true,
+              });
               destroyManagedSession(managed, err);
             }
             return;
           }
+          managed.consecutivePingFailures = 0;
+          managed.lastInboundAt = Date.now();
           options.onPingAck?.(durationMs);
         });
       } catch (err) {
         dispatched = false;
-        if (managed.pingTimeoutTimer) {
-          clearTimeout(managed.pingTimeoutTimer);
+        pingSettled = true;
+        clearTimeout(timeoutTimer);
+        if (managed.pingTimeoutTimer === timeoutTimer) {
           managed.pingTimeoutTimer = undefined;
         }
-        managed.pingInFlight = false;
+        if (managed.pingAttemptSeq === attemptSeq) {
+          managed.pingInFlight = false;
+        }
         if (!closed && !client.closed && !client.destroyed) {
+          const reason = formatUpstreamErrorDetail(err) || "HTTP/2 PING failed";
+          managed.consecutivePingFailures += 1;
+          options.onPingFailure?.({
+            consecutiveFailures: managed.consecutivePingFailures,
+            maxFailures: pingMaxFailures,
+            reason,
+            tripped: true,
+          });
           destroyManagedSession(
             managed,
             err instanceof Error ? err : new Error("HTTP/2 PING failed"),
@@ -1140,11 +1257,14 @@ export async function startAntigravityCloudCodeProxy(
         return;
       }
       if (!dispatched) {
-        if (managed.pingTimeoutTimer) {
-          clearTimeout(managed.pingTimeoutTimer);
+        pingSettled = true;
+        clearTimeout(timeoutTimer);
+        if (managed.pingTimeoutTimer === timeoutTimer) {
           managed.pingTimeoutTimer = undefined;
         }
-        managed.pingInFlight = false;
+        if (managed.pingAttemptSeq === attemptSeq) {
+          managed.pingInFlight = false;
+        }
       }
     }, pingIntervalMs);
     managed.keepaliveTimer.unref?.();
@@ -1215,10 +1335,20 @@ export async function startAntigravityCloudCodeProxy(
       const opened = await openStreamWithSingleReconnect(h2Headers, noBody);
       managed = opened.managed;
       h2Req = opened.h2Req;
-    } catch {
+    } catch (err) {
+      const detail = formatUpstreamErrorDetail(err);
+      options.onUpstreamError?.({
+        stage: "connect",
+        detail: detail || "unknown error",
+        headersSent: res.headersSent,
+      });
       if (!res.headersSent && !res.destroyed) {
         res.writeHead(502);
-        res.end("Upstream HTTP/2 connection failed");
+        res.end(
+          detail
+            ? `Upstream HTTP/2 connection failed: ${detail}`
+            : "Upstream HTTP/2 connection failed",
+        );
       } else if (!res.destroyed) {
         res.destroy();
       }
@@ -1261,6 +1391,9 @@ export async function startAntigravityCloudCodeProxy(
     }
 
     h2Req.once("response", (responseHeaders) => {
+      const now = Date.now();
+      managed.lastActivityAt = now;
+      managed.lastInboundAt = now;
       if (res.destroyed || res.writableEnded) {
         return;
       }
@@ -1278,7 +1411,9 @@ export async function startAntigravityCloudCodeProxy(
     res.on("drain", resumeStream);
 
     h2Req.on("data", (chunk: Buffer) => {
-      managed.lastActivityAt = Date.now();
+      const now = Date.now();
+      managed.lastActivityAt = now;
+      managed.lastInboundAt = now;
       if (res.destroyed || res.writableEnded) {
         return;
       }
@@ -1288,19 +1423,29 @@ export async function startAntigravityCloudCodeProxy(
     });
 
     h2Req.once("end", () => {
-      managed.lastActivityAt = Date.now();
+      const now = Date.now();
+      managed.lastActivityAt = now;
+      managed.lastInboundAt = now;
       res.removeListener("drain", resumeStream);
       if (!res.writableEnded && !res.destroyed) {
         res.end();
       }
     });
 
-    h2Req.once("error", () => {
+    h2Req.once("error", (err) => {
       res.removeListener("drain", resumeStream);
       releaseStream();
+      const detail = formatUpstreamErrorDetail(err);
+      options.onUpstreamError?.({
+        stage: "stream",
+        detail: detail || "unknown error",
+        headersSent: res.headersSent,
+      });
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         res.writeHead(502);
-        res.end("Upstream HTTP/2 stream failed");
+        res.end(
+          detail ? `Upstream HTTP/2 stream failed: ${detail}` : "Upstream HTTP/2 stream failed",
+        );
       } else if (!res.writableEnded && !res.destroyed) {
         res.destroy();
       }

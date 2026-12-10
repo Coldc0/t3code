@@ -9,6 +9,7 @@ import { afterEach, describe, expect } from "vite-plus/test";
 import {
   acquireAntigravityCloudCodeProxy,
   ANTIGRAVITY_DEFAULT_CLOUD_CODE_ENDPOINT,
+  formatUpstreamErrorDetail,
   isAntigravityCloudCodeProxyEnabled,
   parseScutilProxyOutput,
   resolveProxyForUpstream,
@@ -16,6 +17,8 @@ import {
   resolveProxyFromSystemConfig,
   startAntigravityCloudCodeProxy,
   type AntigravityCloudCodeProxyHandle,
+  type AntigravityCloudCodeProxyPingFailureEvent,
+  type AntigravityCloudCodeProxyUpstreamErrorEvent,
 } from "./antigravityCloudCodeProxy.ts";
 
 // Self-signed 127.0.0.1 test certificate used strictly for local loopback HTTP/2 test servers.
@@ -60,12 +63,16 @@ async function startUpstreamH2Server(
   });
   server.on("session", (session) => {
     sessions.add(session);
+    session.on("error", () => undefined);
     session.on("close", () => sessions.delete(session));
     session.on("ping", (payload) => {
       pingFrames.push(Buffer.from(payload));
     });
   });
-  server.on("stream", onStream);
+  server.on("stream", (stream, headers) => {
+    stream.on("error", () => undefined);
+    onStream(stream, headers);
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as NodeNet.AddressInfo).port;
   const close = async () => {
@@ -664,6 +671,219 @@ describe("antigravityCloudCodeProxy", () => {
     await goawaySeen;
     expect(await fetchOnce()).toBe("resp-2");
     expect(seenSessions.size).toBe(2);
+  });
+
+  it("formats upstream error details cleanly and masks proxy credentials", () => {
+    const withCode = Object.assign(
+      new Error("connect failed via http://alice:secret@127.0.0.1:7897\nretry"),
+      {
+        code: "ECONNRESET",
+      },
+    );
+    expect(formatUpstreamErrorDetail(withCode)).toBe(
+      "ECONNRESET: connect failed via http://***@127.0.0.1:7897 retry",
+    );
+    expect(formatUpstreamErrorDetail(new Error("ECONNREFUSED 127.0.0.1:9"))).toBe(
+      "ECONNREFUSED 127.0.0.1:9",
+    );
+    expect(
+      formatUpstreamErrorDetail({ code: "ERR_HTTP2_STREAM_ERROR", message: "Stream closed" }),
+    ).toBe("ERR_HTTP2_STREAM_ERROR: Stream closed");
+  });
+
+  it("tolerates a single transient PING timeout without killing in-flight streams and trips after consecutive failures with detailed 502", async () => {
+    let releaseResponse!: () => void;
+    let requestArrived!: () => void;
+    const arrivedPromise = new Promise<void>((resolve) => {
+      requestArrived = resolve;
+    });
+    const upstream = await startUpstreamH2Server((stream) => {
+      stream.resume();
+      requestArrived();
+      releaseResponse = () => {
+        if (!stream.closed && !stream.destroyed) {
+          stream.respond({ ":status": 200 });
+          stream.end("survived-transient-jitter");
+        }
+      };
+    });
+
+    // Build a controllable TCP relay in front of the upstream TLS/HTTP2 server so we can
+    // pause upstream->client packets (blocking PING ACK) deterministically.
+    const upstreamPort = Number(new URL(upstream.origin).port);
+    let pauseUpstreamToClient = false;
+    const queuedUpstreamChunks: Buffer[] = [];
+    let activeClientSocket: NodeNet.Socket | undefined;
+    const relayServer = NodeNet.createServer((clientSock) => {
+      activeClientSocket = clientSock;
+      const upstreamSock = NodeNet.connect(upstreamPort, "127.0.0.1");
+      clientSock.pipe(upstreamSock);
+      upstreamSock.on("data", (chunk: Buffer) => {
+        if (pauseUpstreamToClient) {
+          queuedUpstreamChunks.push(chunk);
+          return;
+        }
+        clientSock.write(chunk);
+      });
+      upstreamSock.on("end", () => clientSock.end());
+      upstreamSock.on("error", () => clientSock.destroy());
+      clientSock.on("error", () => upstreamSock.destroy());
+    });
+    await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+    const relayPort = (relayServer.address() as NodeNet.AddressInfo).port;
+    closers.push(() => new Promise((resolve) => relayServer.close(() => resolve())));
+
+    const flushRelay = () => {
+      pauseUpstreamToClient = false;
+      if (activeClientSocket && !activeClientSocket.destroyed) {
+        while (queuedUpstreamChunks.length > 0) {
+          activeClientSocket.write(queuedUpstreamChunks.shift()!);
+        }
+      }
+    };
+
+    // Case 1: Single PING timeout recovers once packets resume; in-flight stream returns 200.
+    const transientFailures: AntigravityCloudCodeProxyPingFailureEvent[] = [];
+    let firstFailureSeen!: () => void;
+    const firstFailurePromise = new Promise<void>((resolve) => {
+      firstFailureSeen = resolve;
+    });
+    const proxyRecover = trackProxy(
+      await startAntigravityCloudCodeProxy({
+        upstreamUrl: `https://127.0.0.1:${relayPort}`,
+        env: {},
+        tlsRejectUnauthorized: false,
+        pingIntervalMs: 35,
+        pingTimeoutMs: 45,
+        pingMaxFailures: 2,
+        onPingFailure: (event) => {
+          transientFailures.push(event);
+          if (transientFailures.length === 1) {
+            firstFailureSeen();
+          }
+        },
+      }),
+    );
+
+    const reqPromise1 = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      NodeHttp.get(`${proxyRecover.endpoint}/recover`, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => (body += d));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      }).on("error", reject);
+    });
+
+    await arrivedPromise;
+    pauseUpstreamToClient = true;
+    await firstFailurePromise;
+    expect(transientFailures[0]?.consecutiveFailures).toBe(1);
+    expect(transientFailures[0]?.tripped).toBe(false);
+
+    flushRelay();
+    releaseResponse();
+    const res1 = await reqPromise1;
+    expect(res1.status).toBe(200);
+    expect(res1.body).toBe("survived-transient-jitter");
+
+    // Case 2: Two consecutive PING timeouts trip the session and surface the exact reason in 502.
+    let secondRequestArrived!: () => void;
+    const secondArrivedPromise = new Promise<void>((resolve) => {
+      secondRequestArrived = resolve;
+    });
+    const upstream2 = await startUpstreamH2Server((stream) => {
+      stream.resume();
+      secondRequestArrived();
+      // Keep stream open until proxy trips.
+    });
+    const upstream2Port = Number(new URL(upstream2.origin).port);
+    let dropPackets2 = false;
+    const relayServer2 = NodeNet.createServer((clientSock) => {
+      const upstreamSock = NodeNet.connect(upstream2Port, "127.0.0.1");
+      clientSock.pipe(upstreamSock);
+      upstreamSock.on("data", (chunk: Buffer) => {
+        if (!dropPackets2) {
+          clientSock.write(chunk);
+        }
+      });
+      upstreamSock.on("end", () => clientSock.end());
+      upstreamSock.on("error", () => clientSock.destroy());
+      clientSock.on("error", () => upstreamSock.destroy());
+    });
+    await new Promise<void>((resolve) => relayServer2.listen(0, "127.0.0.1", resolve));
+    const relay2Port = (relayServer2.address() as NodeNet.AddressInfo).port;
+    closers.push(() => new Promise((resolve) => relayServer2.close(() => resolve())));
+
+    const hardFailures: AntigravityCloudCodeProxyPingFailureEvent[] = [];
+    const upstreamErrors: AntigravityCloudCodeProxyUpstreamErrorEvent[] = [];
+    const proxyTrip = trackProxy(
+      await startAntigravityCloudCodeProxy({
+        upstreamUrl: `https://127.0.0.1:${relay2Port}`,
+        env: {},
+        tlsRejectUnauthorized: false,
+        pingIntervalMs: 30,
+        pingTimeoutMs: 40,
+        pingMaxFailures: 2,
+        onPingFailure: (event) => hardFailures.push(event),
+        onUpstreamError: (event) => upstreamErrors.push(event),
+      }),
+    );
+
+    const reqPromise2 = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      NodeHttp.get(`${proxyTrip.endpoint}/trip`, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => (body += d));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      }).on("error", reject);
+    });
+
+    await secondArrivedPromise;
+    dropPackets2 = true;
+    const res2 = await reqPromise2;
+    expect(res2.status).toBe(502);
+    expect(res2.body).toContain(
+      "Upstream HTTP/2 stream failed: HTTP/2 PING timeout after 2 consecutive failures (40ms)",
+    );
+    expect(
+      hardFailures.map((event) => ({ n: event.consecutiveFailures, tripped: event.tripped })),
+    ).toEqual([
+      { n: 1, tripped: false },
+      { n: 2, tripped: true },
+    ]);
+    expect(upstreamErrors[0]?.stage).toBe("stream");
+    expect(upstreamErrors[0]?.detail).toContain("HTTP/2 PING timeout after 2 consecutive failures");
+  });
+
+  it("includes underlying error detail in 502 response when upstream connect fails", async () => {
+    const unusedServer = NodeNet.createServer();
+    await new Promise<void>((resolve) => unusedServer.listen(0, "127.0.0.1", resolve));
+    const closedPort = (unusedServer.address() as NodeNet.AddressInfo).port;
+    await new Promise<void>((resolve) => unusedServer.close(() => resolve()));
+
+    const upstreamErrors: AntigravityCloudCodeProxyUpstreamErrorEvent[] = [];
+    const proxy = trackProxy(
+      await startAntigravityCloudCodeProxy({
+        upstreamUrl: `https://127.0.0.1:${closedPort}`,
+        env: {},
+        tlsRejectUnauthorized: false,
+        onUpstreamError: (event) => upstreamErrors.push(event),
+      }),
+    );
+
+    const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      NodeHttp.get(`${proxy.endpoint}/unreachable`, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => (body += d));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      }).on("error", reject);
+    });
+
+    expect(result.status).toBe(502);
+    expect(result.body).toMatch(/^Upstream HTTP\/2 connection failed: .+ECONNREFUSED/);
+    expect(upstreamErrors[0]?.stage).toBe("connect");
+    expect(upstreamErrors[0]?.detail).toContain("ECONNREFUSED");
   });
 
   it.effect("closes the loopback server when the Effect scope closes", () =>

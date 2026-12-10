@@ -38,7 +38,7 @@
 - **解决问题**：闭源 `agy` CLI 对上游 Cloud Code 禁用 HTTP/2 复用，长思考期间空闲连接易被中间代理在 ~60 秒切断导致静默断流。
 - **实现机制**：
   - T3 Server 为 `oauth-personal` 认证模式启动纯 Node.js 标准库实现的本地 HTTP/1.1 → 上游 HTTPS HTTP/2（强制 `ALPN: h2`）转发器，通过 `--cloud_code_endpoint http://127.0.0.1:<port>` 注入 `agy acp`（登录流程 `--login` 不注入），并向子进程 `NO_PROXY`/`no_proxy` 自动追加回环绕过。
-  - 默认每 `10s` 发送 `HTTP/2 PING`（`15s` 超时销毁重建，空闲 `120s` 自动关闭会话），完整支持直连、显式代理环境变量优先、无环境变量时自动回退读取 macOS 系统代理（`scutil --proxy`，遵循 `NO_PROXY`、`ExceptionsList`、IPv4 CIDR、通配符与回环绕过并支持建连时动态刷新）、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h（含认证）代理与 `SSL_CERT_FILE` 自定义 CA，支持 `GOAWAY` 优雅切换、SSE 背压透传与客户端取消传播（`NGHTTP2_CANCEL`）；代理启动失败时自动告警并回退直连。
+  - 默认每 `10s` 发送 `HTTP/2 PING`（单次超时 `15s`，连续 `2` 次失败再熔断重建，且等待期间收到入站响应/数据帧时不误杀；空闲 `120s` 自动关闭会话；502 错误响应与服务端日志透出脱敏后的底层异常原因），完整支持直连、显式代理环境变量优先、无环境变量时自动回退读取 macOS 系统代理（`scutil --proxy`，遵循 `NO_PROXY`、`ExceptionsList`、IPv4 CIDR、通配符与回环绕过并支持建连时动态刷新）、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h（含认证）代理与 `SSL_CERT_FILE` 自定义 CA，支持 `GOAWAY` 优雅切换、SSE 背压透传与客户端取消传播（`NGHTTP2_CANCEL`）；代理启动失败时自动告警并回退直连。
 - **核心文件**：
   - `apps/server/src/provider/antigravityCloudCodeProxy.ts`
   - `apps/server/src/provider/antigravityAuthSupport.ts`
@@ -105,6 +105,7 @@
 | `T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY`                  | 开启                     | 设为 `0` / `false` / `off` / `no` 可关闭 Cloud Code HTTP/2 保活代理并回退直连 |
 | `T3CODE_ANTIGRAVITY_H2_PING_INTERVAL_MS`                 | `10000`                  | 上游 HTTP/2 `PING` 发送间隔（毫秒）                                           |
 | `T3CODE_ANTIGRAVITY_H2_PING_TIMEOUT_MS`                  | `15000`                  | 上游 HTTP/2 `PING ACK` 超时时间（毫秒）                                       |
+| `T3CODE_ANTIGRAVITY_H2_PING_MAX_FAILURES`                | `2`                      | 连续 `PING` 超时达到该次数后再熔断重建上游 HTTP/2 会话                        |
 | `T3CODE_HOME`                                            | `~/.t3`                  | 自定义 T3 运行时数据根目录（供 `import-incremental.mjs` 与 `T3 Meter` 使用）  |
 | `GITHUB_TOKEN` / `GH_TOKEN`                              | 自动读取 `gh auth token` | `scripts/plus/update.py` 请求 GitHub Releases API 的可选认证凭据              |
 

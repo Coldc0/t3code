@@ -12,6 +12,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -262,6 +263,66 @@ def github_token():
     return None
 
 
+def parse_scutil_proxy(raw):
+    values = {}
+    exceptions = []
+    in_exceptions = False
+    for line in raw.splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed in ("<dictionary> {", "}"):
+            if trimmed == "}":
+                in_exceptions = False
+            continue
+        if in_exceptions:
+            match = re.match(r"^\d+\s*:\s*(.+)$", trimmed)
+            if match:
+                exceptions.append(match.group(1).strip())
+            continue
+        if re.match(r"^ExceptionsList\s*:\s*<array>\s*\{$", trimmed):
+            in_exceptions = True
+            continue
+        match = re.match(r"^([A-Za-z0-9_]+)\s*:\s*(.+)$", trimmed)
+        if match:
+            values[match.group(1)] = match.group(2).strip()
+
+    proxy_url = None
+    if values.get("HTTPSEnable") == "1" and values.get("HTTPSProxy"):
+        port = values.get("HTTPSPort", "").strip()
+        host = values["HTTPSProxy"].strip()
+        proxy_url = f"http://{host}:{port}" if port else f"http://{host}"
+    elif values.get("HTTPEnable") == "1" and values.get("HTTPProxy"):
+        port = values.get("HTTPPort", "").strip()
+        host = values["HTTPProxy"].strip()
+        proxy_url = f"http://{host}:{port}" if port else f"http://{host}"
+    elif values.get("SOCKSEnable") == "1" and values.get("SOCKSProxy"):
+        port = values.get("SOCKSPort", "").strip()
+        host = values["SOCKSProxy"].strip()
+        proxy_url = f"socks5h://{host}:{port}" if port else f"socks5h://{host}"
+
+    no_proxy = ",".join(exceptions) if exceptions else ""
+    return proxy_url, no_proxy
+
+
+def apply_macos_system_proxy():
+    if sys.platform != "darwin":
+        return
+    if any(os.environ.get(k, "").strip() for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
+        return
+    scutil = "/usr/sbin/scutil" if os.path.isfile("/usr/sbin/scutil") else "scutil"
+    try:
+        raw = subprocess.check_output([scutil, "--proxy"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return
+    proxy_url, no_proxy = parse_scutil_proxy(raw)
+    if not proxy_url:
+        return
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        os.environ[key] = proxy_url
+    if no_proxy and not (os.environ.get("NO_PROXY") or os.environ.get("no_proxy")):
+        os.environ["NO_PROXY"] = no_proxy
+        os.environ["no_proxy"] = no_proxy
+
+
 def latest_release():
     base_headers = {
         "User-Agent": "T3-Code-Plus-Updater",
@@ -341,6 +402,7 @@ def main():
     parser.add_argument("--tag")
     parser.add_argument("--apply-only", action="store_true")
     args = parser.parse_args()
+    apply_macos_system_proxy()
     args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (args.state / "update.lock").open("a") as lock:
         try:
