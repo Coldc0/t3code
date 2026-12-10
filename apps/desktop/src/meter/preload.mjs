@@ -14,7 +14,14 @@ const dateTime = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 const percent = (value) => (Number.isFinite(value) ? `${value}%` : "--%");
+const percentDecimal = (value) => (Number.isFinite(value) ? `${Number(value).toFixed(1)}%` : "--");
 const scale = (value) => `${Math.max(0, Math.min(100, value ?? 0))}%`;
+function shortTokens(value) {
+  if (!Number.isFinite(value)) return "--";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
+  return tokens.format(value);
+}
 
 function period(window, short = false) {
   if (window?.durationMinutes === 300) return short ? "5h" : "5 小时";
@@ -50,23 +57,32 @@ window.addEventListener(
     .t3-meter-chevron { width:6px; height:6px; margin:0 2px 3px 0; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg); opacity:.7 }
     .t3-native-meter[aria-expanded=true] .t3-meter-chevron { transform:rotate(225deg); margin-bottom:0 }
     .t3-meter-compact { display:none }
-    .t3-meter-detail { position:fixed; position-anchor:--t3-meter; inset:auto; top:anchor(bottom); right:anchor(right); -webkit-app-region:no-drag; box-sizing:border-box; width:min(340px, calc(100vw - 24px)); max-height:calc(100dvh - 64px); overflow:auto; margin:8px 0 0; padding:14px 16px; border:1px solid var(--border,#38383a); border-radius:12px; background:var(--popover,#202023); color:var(--popover-foreground,#efeff1); box-shadow:0 10px 30px #0004; font:12px/1.4 system-ui; font-variant-numeric:tabular-nums; user-select:text }
+    .t3-meter-detail { position:fixed; position-anchor:--t3-meter; inset:auto; top:anchor(bottom); right:anchor(right); -webkit-app-region:no-drag; box-sizing:border-box; width:min(380px, calc(100vw - 24px)); max-height:calc(100dvh - 64px); overflow:auto; margin:8px 0 0; padding:14px 16px; border:1px solid var(--border,#38383a); border-radius:12px; background:var(--popover,#202023); color:var(--popover-foreground,#efeff1); box-shadow:0 10px 30px #0004; font:12px/1.45 system-ui; font-variant-numeric:tabular-nums; user-select:text }
     .t3-meter-detail h2 { margin:0; font-size:14px; font-weight:650 }
     .t3-meter-detail h3 { margin:0 0 8px; font-size:12px; font-weight:650 }
     .t3-meter-detail [hidden] { display:none }
+    .t3-meter-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px }
+    .t3-meter-badge { font-size:11px; color:var(--muted-foreground,#a1a1a8); white-space:nowrap }
     .t3-meter-model { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px }
     .t3-meter-muted, .t3-meter-model { color:var(--muted-foreground,#a1a1a8) }
-    .t3-meter-detail dl { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:13px 0 0 }
+    .t3-meter-accent { color:#28c466; font-weight:650 }
+    .t3-meter-detail dl { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:11px 0 0 }
     .t3-meter-detail dt { color:var(--muted-foreground,#a1a1a8) }
-    .t3-meter-detail dd { margin:2px 0 0; font-size:17px; font-weight:640 }
+    .t3-meter-detail dd { margin:2px 0 0; font-size:16px; font-weight:640 }
     .t3-meter-detail section { margin-top:12px; padding-top:11px; border-top:1px solid var(--border,#38383a) }
     .t3-meter-detail .t3-meter-row { display:flex; justify-content:space-between; align-items:baseline; gap:8px }
+    .t3-meter-detail .t3-meter-row + .t3-meter-row { margin-top:5px }
     .t3-meter-detail .t3-meter-row strong { white-space:nowrap; font-weight:650 }
+    .t3-meter-kv { margin-top:8px; padding:8px 10px; border-radius:8px; background:color-mix(in srgb,currentColor 5%,transparent) }
+    .t3-meter-kv-row { display:flex; justify-content:space-between; align-items:baseline; gap:8px }
+    .t3-meter-kv-row + .t3-meter-kv-row { margin-top:4px }
+    .t3-meter-kv-val { font-weight:600; text-align:right }
     .t3-meter-detail p { margin:4px 0 0 }
     .t3-meter-detail [data-meter-output]{ margin-top:6px }
     .t3-meter-detail [data-meter-quotas] > div + div { margin-top:9px }
-    .t3-meter-fill { height:4px; overflow:hidden; margin-top:5px; border-radius:3px; background:color-mix(in srgb,currentColor 12%,transparent) }
+    .t3-meter-fill { height:5px; overflow:hidden; margin-top:5px; border-radius:3px; background:color-mix(in srgb,currentColor 12%,transparent) }
     .t3-meter-fill::after { content:""; display:block; width:var(--pct,0%); height:100%; border-radius:inherit; background:var(--meter-fill,#8878d7) }
+    .t3-meter-fill-cache { --meter-fill:#28ae62 }
     [data-meter-quotas] .t3-meter-fill { --meter-fill:#28ae62 }
     .t3-meter-detail footer { margin-top:10px; font-size:11px; text-align:right }
     @supports not (top:anchor(bottom)) {
@@ -91,17 +107,35 @@ window.addEventListener(
     details.setAttribute("role", "dialog");
     details.setAttribute("aria-labelledby", "t3-meter-title");
     details.innerHTML = `
-      <h2 id="t3-meter-title">用量详情</h2>
+      <div class="t3-meter-head">
+        <h2 id="t3-meter-title">用量详情</h2>
+        <span class="t3-meter-badge" data-meter-calls hidden></span>
+      </div>
       <div class="t3-meter-model" data-meter-model hidden></div>
-      <dl>
-        <div><dt>首 token 耗时</dt><dd data-meter-first></dd></div>
-        <div><dt data-meter-speed-label>生成速度</dt><dd data-meter-speed></dd></div>
-      </dl>
-      <p class="t3-meter-muted" data-meter-output hidden></p>
       <section>
-        <div class="t3-meter-row"><h3>上下文用量</h3><strong data-meter-context-percent></strong></div>
+        <div class="t3-meter-row"><h3>上下文窗口</h3><strong data-meter-context-percent></strong></div>
         <div class="t3-meter-fill" data-meter-context-bar aria-hidden="true"></div>
-        <p class="t3-meter-muted" data-meter-context-tokens></p>
+        <div class="t3-meter-kv">
+          <div class="t3-meter-kv-row"><span class="t3-meter-muted">当前占用 / 总容量</span><span class="t3-meter-kv-val" data-meter-context-tokens></span></div>
+          <div class="t3-meter-kv-row" data-meter-context-remain-row hidden><span class="t3-meter-muted">剩余可用空间</span><span class="t3-meter-kv-val" data-meter-context-remain></span></div>
+        </div>
+      </section>
+      <section data-meter-cache-section>
+        <div class="t3-meter-row"><h3>缓存读取占比</h3><strong class="t3-meter-accent" data-meter-cache-pct></strong></div>
+        <div class="t3-meter-fill t3-meter-fill-cache" data-meter-cache-bar aria-hidden="true"></div>
+        <div class="t3-meter-kv">
+          <div class="t3-meter-kv-row"><span class="t3-meter-muted">最近缓存读 / 新输入</span><span class="t3-meter-kv-val" data-meter-cache-split></span></div>
+          <div class="t3-meter-kv-row" data-meter-session-cache-row hidden><span class="t3-meter-muted">会话累计缓存读</span><span class="t3-meter-kv-val" data-meter-session-cache></span></div>
+          <div class="t3-meter-kv-row" data-meter-session-totals-row hidden><span class="t3-meter-muted">会话累计输入 / 输出</span><span class="t3-meter-kv-val" data-meter-session-totals></span></div>
+        </div>
+      </section>
+      <section>
+        <h3>生成性能</h3>
+        <dl>
+          <div><dt>首 token 耗时</dt><dd data-meter-first></dd></div>
+          <div><dt data-meter-speed-label>生成速度</dt><dd data-meter-speed></dd></div>
+        </dl>
+        <p class="t3-meter-muted" data-meter-output hidden></p>
       </section>
       <section>
         <h3>剩余额度</h3>
@@ -113,6 +147,7 @@ window.addEventListener(
     let latest = null;
     const field = (name) => details.querySelector(`[data-meter-${name}]`);
     const model = field("model"),
+      callsBadge = field("calls"),
       detailFirst = field("first"),
       detailSpeed = field("speed"),
       detailSpeedLabel = field("speed-label"),
@@ -120,6 +155,15 @@ window.addEventListener(
       contextPercent = field("context-percent"),
       contextBar = field("context-bar"),
       contextTokens = field("context-tokens"),
+      contextRemainRow = field("context-remain-row"),
+      contextRemain = field("context-remain"),
+      cachePct = field("cache-pct"),
+      cacheBar = field("cache-bar"),
+      cacheSplit = field("cache-split"),
+      sessionCacheRow = field("session-cache-row"),
+      sessionCache = field("session-cache"),
+      sessionTotalsRow = field("session-totals-row"),
+      sessionTotals = field("session-totals"),
       quotaRows = field("quotas"),
       updated = field("updated");
 
@@ -183,6 +227,72 @@ window.addEventListener(
       model.hidden = !data?.model;
       model.textContent = data?.model ?? "";
       model.title = model.textContent;
+      const calls = data?.requestCount;
+      callsBadge.hidden = !Number.isFinite(calls) || calls <= 0;
+      callsBadge.textContent = callsBadge.hidden ? "" : `本会话 ${tokens.format(calls)} 次调用`;
+
+      const contextPct = contextValue(data);
+      const exactContextPct =
+        Number.isFinite(data?.contextUsed) &&
+        Number.isFinite(data?.contextLimit) &&
+        data.contextLimit > 0
+          ? Number(((data.contextUsed / data.contextLimit) * 100).toFixed(1))
+          : null;
+      contextPercent.textContent = exactContextPct === null ? "" : percentDecimal(exactContextPct);
+      contextBar.hidden = contextPct === null;
+      contextBar.style.setProperty("--pct", scale(exactContextPct ?? contextPct));
+      contextTokens.textContent = Number.isFinite(data?.contextUsed)
+        ? `${tokens.format(data.contextUsed)}${data.contextLimit > 0 ? ` / ${tokens.format(data.contextLimit)}` : ""} tokens`
+        : "上下文未上报";
+      const hasRemain = Number.isFinite(data?.contextRemaining);
+      contextRemainRow.hidden = !hasRemain;
+      contextRemain.textContent = hasRemain
+        ? `${tokens.format(data.contextRemaining)} tokens (${shortTokens(data.contextRemaining)})`
+        : "";
+
+      const latestCachePct = Number.isFinite(data?.cacheReadPct) ? data.cacheReadPct : null;
+      cachePct.textContent = latestCachePct === null ? "未上报" : percentDecimal(latestCachePct);
+      cacheBar.hidden = latestCachePct === null;
+      cacheBar.style.setProperty("--pct", scale(latestCachePct));
+      if (Number.isFinite(data?.cacheReadTokens) || Number.isFinite(data?.inputTokens)) {
+        const cacheVal = data?.cacheReadTokens ?? 0;
+        const freshVal = data?.inputTokens ?? 0;
+        cacheSplit.textContent = `${tokens.format(cacheVal)} / ${tokens.format(freshVal)}`;
+        cacheSplit.title = `缓存读取 ${tokens.format(cacheVal)} · 未缓存新输入 ${tokens.format(freshVal)} · 总输入 ${tokens.format(cacheVal + freshVal)} tokens`;
+      } else {
+        cacheSplit.textContent = "未上报";
+        cacheSplit.title = "";
+      }
+
+      const sess = data?.session;
+      const hasSessCache = sess && Number.isFinite(sess.cacheReadPct);
+      sessionCacheRow.hidden = !hasSessCache;
+      if (hasSessCache) {
+        const hitInfo =
+          Number.isFinite(sess.cacheHitRequests) &&
+          Number.isFinite(sess.evaluatedRequests) &&
+          sess.evaluatedRequests > 0
+            ? ` (命中 ${sess.cacheHitRequests}/${sess.evaluatedRequests})`
+            : "";
+        sessionCache.textContent = `${percentDecimal(sess.cacheReadPct)}${hitInfo}`;
+        sessionCache.title = `累计缓存读取 ${tokens.format(sess.cacheReadTokens ?? 0)} / 累计总输入 ${tokens.format(sess.totalInputTokens ?? 0)} tokens`;
+      }
+
+      const hasSessTotals =
+        sess && (Number.isFinite(sess.totalInputTokens) || Number.isFinite(sess.outputTokens));
+      sessionTotalsRow.hidden = !hasSessTotals;
+      if (hasSessTotals) {
+        const inPart = Number.isFinite(sess.totalInputTokens)
+          ? shortTokens(sess.totalInputTokens)
+          : "--";
+        const outPart = Number.isFinite(sess.outputTokens) ? shortTokens(sess.outputTokens) : "--";
+        sessionTotals.textContent = `${inPart} / ${outPart}`;
+        const thinkSuffix = Number.isFinite(sess.thinkingOutputTokens)
+          ? ` (含思考 ${tokens.format(sess.thinkingOutputTokens)})`
+          : "";
+        sessionTotals.title = `累计总输入 ${tokens.format(sess.totalInputTokens ?? 0)}（缓存 ${tokens.format(sess.cacheReadTokens ?? 0)} + 新输入 ${tokens.format(sess.uncachedInputTokens ?? 0)}）· 累计输出 ${tokens.format(sess.outputTokens ?? 0)}${thinkSuffix}`;
+      }
+
       detailFirst.textContent = Number.isFinite(data?.first)
         ? `${data.first.toFixed(2)} s`
         : "未上报";
@@ -192,20 +302,22 @@ window.addEventListener(
       detailSpeedLabel.textContent = data?.average ? "整轮平均速度" : "生成速度";
       detailSpeedLabel.title = data?.average ? "整轮耗时包含工具执行" : "";
       const parts = [];
-      if (Number.isFinite(data?.outputTokens))
-        parts.push(`${tokens.format(data.outputTokens)} 输出 tokens`);
+      if (Number.isFinite(data?.outputTokens)) {
+        const breakdown = [];
+        if (Number.isFinite(data?.thinkingOutputTokens))
+          breakdown.push(`思考 ${tokens.format(data.thinkingOutputTokens)}`);
+        if (Number.isFinite(data?.responseOutputTokens))
+          breakdown.push(`正文 ${tokens.format(data.responseOutputTokens)}`);
+        parts.push(
+          `输出 ${tokens.format(data.outputTokens)} tokens${breakdown.length ? ` (${breakdown.join(" · ")})` : ""}`,
+        );
+      }
       if (Number.isFinite(data?.seconds)) {
         parts.push(`${data.average ? "整轮" : "生成"} ${data.seconds.toFixed(2)} s`);
       }
       output.hidden = parts.length === 0;
       output.textContent = parts.join(" · ");
-      const contextPct = contextValue(data);
-      contextPercent.textContent = contextPct === null ? "" : percent(contextPct);
-      contextBar.hidden = contextPct === null;
-      contextBar.style.setProperty("--pct", scale(contextPct));
-      contextTokens.textContent = Number.isFinite(data?.contextUsed)
-        ? `${tokens.format(data.contextUsed)}${data.contextLimit > 0 ? ` / ${tokens.format(data.contextLimit)}` : ""} tokens`
-        : "上下文未上报";
+
       const windows = data?.limits?.windows ?? [];
       const labels = windows.map((window) => period(window));
       quotaRows.className = windows.length ? "" : "t3-meter-muted";
@@ -250,9 +362,15 @@ window.addEventListener(
             .join(" · ")
         : "剩余额度未上报";
       quotaPeriod.textContent = period(windows[0], true);
-      context.cell.title = Number.isFinite(data?.contextUsed)
-        ? `上下文已用 ${tokens.format(data.contextUsed)} tokens`
-        : "上下文未上报";
+      if (Number.isFinite(data?.contextUsed)) {
+        const cap = data.contextLimit > 0 ? ` / ${tokens.format(data.contextLimit)}` : "";
+        const cacheHint = Number.isFinite(data?.cacheReadPct)
+          ? ` · 缓存读 ${percentDecimal(data.cacheReadPct)}`
+          : "";
+        context.cell.title = `上下文 ${tokens.format(data.contextUsed)}${cap} tokens${cacheHint}`;
+      } else {
+        context.cell.title = "上下文未上报";
+      }
       speed.value.data =
         (Number.isFinite(data?.speed) ? data.speed.toFixed(1) : "--") +
         " tok/s" +

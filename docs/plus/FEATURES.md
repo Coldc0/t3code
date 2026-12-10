@@ -65,7 +65,7 @@
 - **解决问题**：在聊天标题栏直接观测模型额度与生成性能，无需切出窗口。
 - **实现机制**：
   - Electron 主进程注册只读 IPC `t3-meter:read`，Preload 在 `[data-chat-header]` 注入 `t3-native-meter` 状态栏（每隔 3 秒轮询，页面隐藏或窗口缩窄时自动降载/隐藏）。
-  - 实时展示：**剩余额度（百分比环形指示 + 5h/周窗口）**、**上下文使用率与 token 数**、**模型生成速度（`tok/s`）** 及 **首 token 耗时（`s`）**（分别从本地 Antigravity ACP conversation DB 的 `gen_metadata`、Codex `rollout_*.jsonl` 与本地 T3 WebSocket 只读 snapshot 提取数值字段，不读取提示词与正文内容）。
+  - 实时展示：**剩余额度（百分比环形指示 + 5h/周窗口）**、**上下文使用率与 token 数**、**模型生成速度（`tok/s`）** 及 **首 token 耗时（`s`）**（分别从本地 Antigravity ACP conversation DB 的 `gen_metadata`、Codex `rollout_*.jsonl` 与本地 T3 WebSocket 只读 snapshot 提取数值字段，不读取提示词与正文内容）；点击状态栏可展开详情 Popover，查看上下文当前占用/总容量/剩余空间、最近一次与本会话加权缓存读取占比（缓存读与新输入拆分及命中次数）、输出思考/正文拆分及全窗口配额倒计时。
 - **核心文件**：
   - `apps/desktop/src/main.ts`
   - `apps/desktop/src/preload.ts`
