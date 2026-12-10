@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off - 本地 HTTP/1.1 到上游 HTTP/2 PING 保活转发器需要直接操作 Node 原生 socket/http2 帧与定时器。
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
@@ -18,6 +19,8 @@ const DEFAULT_IDLE_CLOSE_MS = 120_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
 const SERVER_KEEP_ALIVE_TIMEOUT_MS = 60_000;
 const SOCKET_TCP_KEEPALIVE_DELAY_MS = 30_000;
+const SYSTEM_PROXY_COMMAND_TIMEOUT_MS = 1_500;
+const SYSTEM_PROXY_CACHE_TTL_MS = 5_000;
 
 const DISABLED_ENV_VALUES = new Set(["0", "false", "off", "no"]);
 
@@ -38,9 +41,27 @@ const HOP_BY_HOP_HEADERS = new Set([
 const METHODS_WITHOUT_BODY = new Set(["GET", "HEAD"]);
 const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks5:", "socks5h:"]);
 
+export interface SystemProxyEndpoint {
+  readonly host: string;
+  readonly port?: string;
+}
+
+export interface MacOsSystemProxyConfig {
+  readonly httpProxy?: SystemProxyEndpoint;
+  readonly httpsProxy?: SystemProxyEndpoint;
+  readonly socksProxy?: SystemProxyEndpoint;
+  readonly exceptions?: ReadonlyArray<string>;
+  readonly excludeSimpleHostnames?: boolean;
+}
+
 export interface AntigravityCloudCodeProxyOptions {
   readonly upstreamUrl?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly systemProxyLookup?: () =>
+    | Promise<MacOsSystemProxyConfig | undefined>
+    | MacOsSystemProxyConfig
+    | undefined;
   readonly pingIntervalMs?: number;
   readonly pingTimeoutMs?: number;
   readonly idleCloseMs?: number;
@@ -110,6 +131,47 @@ export function isAntigravityCloudCodeProxyEnabled(env: NodeJS.ProcessEnv = proc
   return !DISABLED_ENV_VALUES.has(normalized);
 }
 
+function parseIpv4ToUint32(host: string): number | undefined {
+  if (NodeNet.isIPv4(host) === false) return undefined;
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  let value = 0;
+  for (const part of parts) {
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return undefined;
+    value = value * 256 + octet;
+  }
+  return value >>> 0;
+}
+
+function matchesIpv4Cidr(host: string, cidr: string): boolean {
+  const slash = cidr.indexOf("/");
+  if (slash === -1) return false;
+  const baseIp = parseIpv4ToUint32(cidr.slice(0, slash));
+  const prefixLength = Number(cidr.slice(slash + 1));
+  if (
+    baseIp === undefined ||
+    !Number.isInteger(prefixLength) ||
+    prefixLength < 0 ||
+    prefixLength > 32
+  ) {
+    return false;
+  }
+  const targetIp = parseIpv4ToUint32(host);
+  if (targetIp === undefined) return false;
+  if (prefixLength === 0) return true;
+  const mask = (0xffffffff << (32 - prefixLength)) >>> 0;
+  return (targetIp & mask) === (baseIp & mask);
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = stripIpv6Brackets(host).trim().toLowerCase();
+  if (normalized === "localhost" || normalized.endsWith(".localhost") || normalized === "::1") {
+    return true;
+  }
+  return matchesIpv4Cidr(normalized, "127.0.0.0/8");
+}
+
 function matchesNoProxyEntry(
   upstreamHost: string,
   upstreamPort: string,
@@ -118,6 +180,12 @@ function matchesNoProxyEntry(
   const entry = rawEntry.trim().toLowerCase();
   if (entry === "") return false;
   if (entry === "*") return true;
+  if (entry === "<local>") {
+    return !upstreamHost.includes(".") && NodeNet.isIP(upstreamHost) === 0;
+  }
+  if (entry.includes("/") && matchesIpv4Cidr(upstreamHost, entry)) {
+    return true;
+  }
 
   let entryHost = entry;
   let entryPort: string | undefined;
@@ -145,7 +213,12 @@ function matchesNoProxyEntry(
     return false;
   }
 
-  const normalizedEntryHost = entryHost.startsWith(".") ? entryHost.slice(1) : entryHost;
+  let normalizedEntryHost = entryHost;
+  if (normalizedEntryHost.startsWith("*.")) {
+    normalizedEntryHost = normalizedEntryHost.slice(2);
+  } else if (normalizedEntryHost.startsWith(".")) {
+    normalizedEntryHost = normalizedEntryHost.slice(1);
+  }
   if (normalizedEntryHost === "") return false;
 
   return upstreamHost === normalizedEntryHost || upstreamHost.endsWith(`.${normalizedEntryHost}`);
@@ -162,6 +235,167 @@ function isBypassedByNoProxy(upstream: URL, env: NodeJS.ProcessEnv): boolean {
     }
   }
   return false;
+}
+
+function parseSystemProxyEndpointUrl(
+  endpoint: SystemProxyEndpoint | undefined,
+  defaultScheme: "http:" | "socks5h:",
+): URL | undefined {
+  if (!endpoint) return undefined;
+  const rawHost = endpoint.host.trim();
+  if (!rawHost) return undefined;
+
+  if (rawHost.includes("://")) {
+    try {
+      const parsed = new URL(rawHost);
+      if (ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) && parsed.hostname) {
+        if (!parsed.port && endpoint.port?.trim()) {
+          parsed.port = endpoint.port.trim();
+        }
+        return parsed;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  const hostWithoutBrackets = stripIpv6Brackets(rawHost);
+  const formattedHost = hostWithoutBrackets.includes(":")
+    ? `[${hostWithoutBrackets}]`
+    : hostWithoutBrackets;
+  const rawPort = endpoint.port?.trim();
+  if (rawPort !== undefined && rawPort !== "" && !/^\d+$/.test(rawPort)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(`${defaultScheme}//${formattedHost}${rawPort ? `:${rawPort}` : ""}`);
+    return ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol) && parsed.hostname ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseScutilProxyOutput(stdout: string): MacOsSystemProxyConfig {
+  const topLevel = new Map<string, string>();
+  const exceptions: Array<string> = [];
+  let inExceptionsList = false;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (inExceptionsList) {
+      if (trimmed === "}") {
+        inExceptionsList = false;
+        continue;
+      }
+      const itemMatch = /^\d+\s*:\s*(.+)$/.exec(trimmed);
+      if (itemMatch?.[1]) {
+        const value = itemMatch[1].trim();
+        if (value) exceptions.push(value);
+      }
+      continue;
+    }
+
+    if (/^ExceptionsList\s*:\s*<array>\s*\{$/i.test(trimmed)) {
+      inExceptionsList = true;
+      continue;
+    }
+
+    const kvMatch = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(trimmed);
+    if (!kvMatch?.[1]) continue;
+    const key = kvMatch[1];
+    const value = (kvMatch[2] ?? "").trim();
+    if (value.startsWith("<dictionary>") || value.startsWith("<array>")) continue;
+    topLevel.set(key, value);
+  }
+
+  const makeEndpoint = (
+    enableKey: string,
+    hostKey: string,
+    portKey: string,
+  ): SystemProxyEndpoint | undefined => {
+    if (topLevel.get(enableKey) !== "1") return undefined;
+    const host = topLevel.get(hostKey)?.trim();
+    if (!host) return undefined;
+    const port = topLevel.get(portKey)?.trim();
+    return port ? { host, port } : { host };
+  };
+
+  const httpProxy = makeEndpoint("HTTPEnable", "HTTPProxy", "HTTPPort");
+  const httpsProxy = makeEndpoint("HTTPSEnable", "HTTPSProxy", "HTTPSPort");
+  const socksProxy = makeEndpoint("SOCKSEnable", "SOCKSProxy", "SOCKSPort");
+  const excludeSimpleHostnames = topLevel.get("ExcludeSimpleHostnames") === "1";
+
+  return {
+    ...(httpProxy ? { httpProxy } : {}),
+    ...(httpsProxy ? { httpsProxy } : {}),
+    ...(socksProxy ? { socksProxy } : {}),
+    ...(exceptions.length > 0 ? { exceptions } : {}),
+    ...(excludeSimpleHostnames ? { excludeSimpleHostnames } : {}),
+  };
+}
+
+export function resolveProxyFromSystemConfig(
+  upstream: URL,
+  config: MacOsSystemProxyConfig,
+): URL | undefined {
+  const upstreamHost = stripIpv6Brackets(upstream.hostname).toLowerCase();
+  if (isLoopbackHost(upstreamHost)) {
+    return undefined;
+  }
+  if (
+    config.excludeSimpleHostnames === true &&
+    !upstreamHost.includes(".") &&
+    NodeNet.isIP(upstreamHost) === 0
+  ) {
+    return undefined;
+  }
+  const upstreamPort = upstream.port || defaultPortForProtocol(upstream.protocol);
+  if (config.exceptions) {
+    for (const entry of config.exceptions) {
+      if (matchesNoProxyEntry(upstreamHost, upstreamPort, entry)) {
+        return undefined;
+      }
+    }
+  }
+
+  if (upstream.protocol === "http:") {
+    return (
+      parseSystemProxyEndpointUrl(config.httpProxy, "http:") ??
+      parseSystemProxyEndpointUrl(config.socksProxy, "socks5h:")
+    );
+  }
+  return (
+    parseSystemProxyEndpointUrl(config.httpsProxy, "http:") ??
+    parseSystemProxyEndpointUrl(config.socksProxy, "socks5h:")
+  );
+}
+
+export async function readMacOsSystemProxy(options?: {
+  readonly platform?: NodeJS.Platform;
+  readonly timeoutMs?: number;
+}): Promise<MacOsSystemProxyConfig | undefined> {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Plain Node proxy helper can run outside an Effect runtime.
+  if ((options?.platform ?? process.platform) !== "darwin") {
+    return undefined;
+  }
+  const timeoutMs = options?.timeoutMs ?? SYSTEM_PROXY_COMMAND_TIMEOUT_MS;
+  return await new Promise<MacOsSystemProxyConfig | undefined>((resolve) => {
+    NodeChildProcess.execFile(
+      "scutil",
+      ["--proxy"],
+      { timeout: timeoutMs, windowsHide: true, encoding: "utf8" },
+      (error, stdout) => {
+        if (error || !stdout) {
+          resolve(undefined);
+          return;
+        }
+        resolve(parseScutilProxyOutput(stdout));
+      },
+    );
+  });
 }
 
 export function resolveProxyForUpstream(
@@ -191,6 +425,36 @@ export function resolveProxyForUpstream(
     }
   }
   return undefined;
+}
+
+export async function resolveProxyForUpstreamWithSystemFallback(
+  upstream: URL,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    readonly systemProxyLookup?: () =>
+      | Promise<MacOsSystemProxyConfig | undefined>
+      | MacOsSystemProxyConfig
+      | undefined;
+    readonly platform?: NodeJS.Platform;
+  },
+): Promise<URL | undefined> {
+  if (isBypassedByNoProxy(upstream, env)) {
+    return undefined;
+  }
+  const envProxy = resolveProxyForUpstream(upstream, env);
+  if (envProxy) {
+    return envProxy;
+  }
+  if (isLoopbackHost(upstream.hostname)) {
+    return undefined;
+  }
+  const systemConfig = options?.systemProxyLookup
+    ? await options.systemProxyLookup()
+    : await readMacOsSystemProxy(options?.platform ? { platform: options.platform } : undefined);
+  if (!systemConfig) {
+    return undefined;
+  }
+  return resolveProxyFromSystemConfig(upstream, systemConfig);
 }
 
 function loadCustomCaBundle(env: NodeJS.ProcessEnv): ReadonlyArray<string> | undefined {
@@ -647,7 +911,32 @@ export async function startAntigravityCloudCodeProxy(
 ): Promise<AntigravityCloudCodeProxyHandle> {
   const env = options.env ?? process.env;
   const upstream = new URL(options.upstreamUrl ?? ANTIGRAVITY_DEFAULT_CLOUD_CODE_ENDPOINT);
-  const proxyUrl = resolveProxyForUpstream(upstream, env);
+  let cachedSystemProxyUrl: URL | undefined;
+  let systemProxyCachedAt = 0;
+  const resolveCurrentProxyUrl = async (): Promise<URL | undefined> => {
+    if (isBypassedByNoProxy(upstream, env)) {
+      return undefined;
+    }
+    const envProxy = resolveProxyForUpstream(upstream, env);
+    if (envProxy) {
+      return envProxy;
+    }
+    if (isLoopbackHost(upstream.hostname)) {
+      return undefined;
+    }
+    const now = Date.now();
+    if (systemProxyCachedAt > 0 && now - systemProxyCachedAt < SYSTEM_PROXY_CACHE_TTL_MS) {
+      return cachedSystemProxyUrl;
+    }
+    const resolved = await resolveProxyForUpstreamWithSystemFallback(upstream, env, {
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.systemProxyLookup ? { systemProxyLookup: options.systemProxyLookup } : {}),
+    });
+    cachedSystemProxyUrl = resolved;
+    systemProxyCachedAt = Date.now();
+    return resolved;
+  };
+  const initialProxyUrl = await resolveCurrentProxyUrl();
   const ca = loadCustomCaBundle(env);
   const pingIntervalMs = parsePositiveIntOption(
     options.pingIntervalMs,
@@ -711,9 +1000,10 @@ export async function startAntigravityCloudCodeProxy(
     if (closed) {
       throw new Error("Antigravity Cloud Code proxy is closed");
     }
+    const currentProxyUrl = await resolveCurrentProxyUrl();
     const rawSocket = await openUpstreamSocket({
       upstream,
-      proxyUrl,
+      proxyUrl: currentProxyUrl,
       timeoutMs: connectTimeoutMs,
       rejectUnauthorized,
       ca,
@@ -1069,7 +1359,7 @@ export async function startAntigravityCloudCodeProxy(
   return {
     endpoint,
     upstream: upstream.origin,
-    proxyUrl: formatProxyLabel(proxyUrl),
+    proxyUrl: formatProxyLabel(initialProxyUrl),
     close,
   };
 }

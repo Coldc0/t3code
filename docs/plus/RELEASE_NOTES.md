@@ -10,7 +10,9 @@
 
 - **Antigravity Cloud Code 内嵌 HTTP/2 PING 保活代理**
   - 为 `oauth-personal` 下的 `agy acp` 注入纯 Node.js 本地 HTTP/1.1 → 上游 HTTPS HTTP/2（`ALPN: h2`）转发器，每 10s 发送 `HTTP/2 PING`（15s 超时重建、空闲 120s 自动回收），绕开 `agy` CLI 禁用 HTTP/2 导致长思考在代理侧 ~60s 断流的问题。
-  - 完整支持直连、`NO_PROXY`、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h 代理认证、`SSL_CERT_FILE`、`GOAWAY` 优雅切换与 SSE 背压/取消透传；可通过 `T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY=0` 关闭。
+  - 完整支持直连、`NO_PROXY`（含 IPv4 CIDR 与 `*.domain` 通配符）、无环境变量时自动回退读取 macOS 系统代理（`scutil --proxy`，遵循 `ExceptionsList` 与回环绕过并在新建会话时动态刷新）、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h 代理认证、`SSL_CERT_FILE`、`GOAWAY` 优雅切换与 SSE 背压/取消透传；可通过 `T3CODE_ANTIGRAVITY_H2_KEEPALIVE_PROXY=0` 关闭。
+- **Antigravity 半路过渡播报早停自动续跑**
+  - 当模型仅输出短过渡句（如“正在修改…”）却漏发 `tool_calls` 导致提前 `end_turn` 时，服务端自动在同一 turn 内补推继续执行（默认最多 2 次，可通过 `T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS` 配置，自动排除 `plan` 模式、提问、报错与正常完成总结）。
 - **修复 `agentSessions.importSelected` 跨 Provider 历史分叉空转重试**
   - `AgentSessionImportResult` 新增可选字段 `skippedNativeSessionIds`，将 `targetThreads` 中“活跃运行中 / 末尾尚未回复完成”与“原生历史更短、首回合分叉、项目变更/归档/已删除等当前版本固定不可合并”明确区分，防止外部分发器反复投递同一个旧 rollout 文件；普通 `agentSessions.import` 返回结构保持不变。
 - **修复本地自动更新器 GitHub API 403 限流**

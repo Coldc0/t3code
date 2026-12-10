@@ -10,7 +10,10 @@ import {
   acquireAntigravityCloudCodeProxy,
   ANTIGRAVITY_DEFAULT_CLOUD_CODE_ENDPOINT,
   isAntigravityCloudCodeProxyEnabled,
+  parseScutilProxyOutput,
   resolveProxyForUpstream,
+  resolveProxyForUpstreamWithSystemFallback,
+  resolveProxyFromSystemConfig,
   startAntigravityCloudCodeProxy,
   type AntigravityCloudCodeProxyHandle,
 } from "./antigravityCloudCodeProxy.ts";
@@ -152,6 +155,134 @@ describe("antigravityCloudCodeProxy", () => {
         ALL_PROXY: "invalid-scheme://",
       }),
     ).toBeUndefined();
+
+    expect(
+      resolveProxyForUpstream(new URL("https://10.96.21.90:443"), {
+        HTTPS_PROXY: "http://127.0.0.1:7897",
+        NO_PROXY: "10.0.0.0/8,*.sankuai.com",
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveProxyForUpstream(new URL("https://km.sankuai.com"), {
+        HTTPS_PROXY: "http://127.0.0.1:7897",
+        NO_PROXY: "10.0.0.0/8,*.sankuai.com",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("parses macOS scutil --proxy output and resolves system proxy fallback with exceptions and loopback bypass", async () => {
+    const parsed = parseScutilProxyOutput(`<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : 10.0.0.0/8
+    3 : localhost
+    4 : *.local
+    5 : <local>
+    6 : *.sankuai.com
+  }
+  ExcludeSimpleHostnames : 1
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7898
+  SOCKSProxy : 127.0.0.1
+}`);
+    expect(parsed).toEqual({
+      httpProxy: { host: "127.0.0.1", port: "7897" },
+      httpsProxy: { host: "127.0.0.1", port: "7897" },
+      socksProxy: { host: "127.0.0.1", port: "7898" },
+      exceptions: [
+        "127.0.0.1",
+        "192.168.0.0/16",
+        "10.0.0.0/8",
+        "localhost",
+        "*.local",
+        "<local>",
+        "*.sankuai.com",
+      ],
+      excludeSimpleHostnames: true,
+    });
+
+    const upstream = new URL(ANTIGRAVITY_DEFAULT_CLOUD_CODE_ENDPOINT);
+    expect(resolveProxyFromSystemConfig(upstream, parsed)?.toString()).toBe(
+      "http://127.0.0.1:7897/",
+    );
+    expect(
+      resolveProxyFromSystemConfig(upstream, {
+        socksProxy: { host: "127.0.0.1", port: "7898" },
+      })?.toString(),
+    ).toBe("socks5h://127.0.0.1:7898");
+    expect(
+      resolveProxyFromSystemConfig(upstream, {
+        httpsProxy: { host: "::1", port: "7897" },
+      })?.toString(),
+    ).toBe("http://[::1]:7897/");
+
+    for (const bypassed of [
+      "https://127.0.0.1:443",
+      "https://localhost:8443",
+      "https://[::1]:443",
+      "https://192.168.1.50",
+      "https://10.176.19.172",
+      "https://km.sankuai.com",
+      "https://intranet",
+    ]) {
+      expect(resolveProxyFromSystemConfig(new URL(bypassed), parsed)).toBeUndefined();
+    }
+
+    let lookupCount = 0;
+    const lookup = () => {
+      lookupCount += 1;
+      return parsed;
+    };
+
+    expect(
+      (
+        await resolveProxyForUpstreamWithSystemFallback(
+          upstream,
+          { HTTPS_PROXY: "http://127.0.0.1:9999" },
+          { systemProxyLookup: lookup },
+        )
+      )?.toString(),
+    ).toBe("http://127.0.0.1:9999/");
+    expect(lookupCount).toBe(0);
+
+    expect(
+      await resolveProxyForUpstreamWithSystemFallback(
+        upstream,
+        { NO_PROXY: ".googleapis.com" },
+        { systemProxyLookup: lookup },
+      ),
+    ).toBeUndefined();
+    expect(lookupCount).toBe(0);
+
+    expect(
+      (
+        await resolveProxyForUpstreamWithSystemFallback(upstream, {}, { systemProxyLookup: lookup })
+      )?.toString(),
+    ).toBe("http://127.0.0.1:7897/");
+    expect(lookupCount).toBe(1);
+
+    const disabledParsed = parseScutilProxyOutput(`<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}`);
+    expect(resolveProxyFromSystemConfig(upstream, disabledParsed)).toBeUndefined();
+
+    const handle = trackProxy(
+      await startAntigravityCloudCodeProxy({
+        upstreamUrl: ANTIGRAVITY_DEFAULT_CLOUD_CODE_ENDPOINT,
+        env: {},
+        systemProxyLookup: () => parsed,
+      }),
+    );
+    expect(handle.proxyUrl).toBe("http://127.0.0.1:7897");
   });
 
   it("forwards JSON POST over TLS HTTP/2 and strips hop-by-hop headers", async () => {

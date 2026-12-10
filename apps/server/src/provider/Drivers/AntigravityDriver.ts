@@ -452,7 +452,10 @@ export const AntigravityDriver: ProviderDriver<
     const profileDirectory = directories.profile;
     const cloudCodeProxy =
       auth.authMethod === "oauth-personal" && isAntigravityCloudCodeProxyEnabled(processEnvironment)
-        ? yield* acquireAntigravityCloudCodeProxy({ env: processEnvironment }).pipe(
+        ? yield* acquireAntigravityCloudCodeProxy({
+            env: processEnvironment,
+            platform: hostPlatform,
+          }).pipe(
             Effect.tap((proxy) =>
               Effect.logInfo(ANTIGRAVITY_CLOUD_CODE_PROXY_MARKER, {
                 driver: DRIVER,

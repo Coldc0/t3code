@@ -12,6 +12,7 @@
 - **实现机制**：
   - 默认 3 分钟无进展触发恢复（长耗时命令与审批等待期间自动暂停计时），最多自动续跑 6 次（`T3CODE_ANTIGRAVITY_IDLE_TIMEOUT_MINUTES`、`T3CODE_ANTIGRAVITY_INACTIVITY_AUTO_RESUME_MAX_ATTEMPTS`）。
   - 优先等待并核对 Antigravity 原生 prompt 结果；超时后自动重启 ACP 运行时、恢复同一原生会话并在当前 turn 内发送续跑指令，避免重载期间重复投影历史记录。
+  - 新增**半路过渡播报早停自动续跑**：当模型仅输出一句“正在修改… / 现在继续…”等短过渡句而未发出 `tool_calls` 便提前 `end_turn` 时，自动在当前 turn 内补推续跑（最多 2 次，支持 `T3CODE_ANTIGRAVITY_PREMATURE_END_TURN_MAX_ATTEMPTS`，排除 `plan` 模式、提问与完成总结）。
   - 在「Settings → 维护」提供 `Antigravity 自动续跑上限` 配置项（`antigravityInactivityRetryLimit`，`0` 为关闭，留空沿用启动默认值）。
 - **核心文件**：
   - `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts`
@@ -37,7 +38,7 @@
 - **解决问题**：闭源 `agy` CLI 对上游 Cloud Code 禁用 HTTP/2 复用，长思考期间空闲连接易被中间代理在 ~60 秒切断导致静默断流。
 - **实现机制**：
   - T3 Server 为 `oauth-personal` 认证模式启动纯 Node.js 标准库实现的本地 HTTP/1.1 → 上游 HTTPS HTTP/2（强制 `ALPN: h2`）转发器，通过 `--cloud_code_endpoint http://127.0.0.1:<port>` 注入 `agy acp`（登录流程 `--login` 不注入），并向子进程 `NO_PROXY`/`no_proxy` 自动追加回环绕过。
-  - 默认每 `10s` 发送 `HTTP/2 PING`（`15s` 超时销毁重建，空闲 `120s` 自动关闭会话），完整支持直连、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h（含认证）代理与 `SSL_CERT_FILE` 自定义 CA，支持 `GOAWAY` 优雅切换、SSE 背压透传与客户端取消传播（`NGHTTP2_CANCEL`）；代理启动失败时自动告警并回退直连。
+  - 默认每 `10s` 发送 `HTTP/2 PING`（`15s` 超时销毁重建，空闲 `120s` 自动关闭会话），完整支持直连、显式代理环境变量优先、无环境变量时自动回退读取 macOS 系统代理（`scutil --proxy`，遵循 `NO_PROXY`、`ExceptionsList`、IPv4 CIDR、通配符与回环绕过并支持建连时动态刷新）、HTTP/HTTPS `CONNECT` 隧道、SOCKS5/SOCKS5h（含认证）代理与 `SSL_CERT_FILE` 自定义 CA，支持 `GOAWAY` 优雅切换、SSE 背压透传与客户端取消传播（`NGHTTP2_CANCEL`）；代理启动失败时自动告警并回退直连。
 - **核心文件**：
   - `apps/server/src/provider/antigravityCloudCodeProxy.ts`
   - `apps/server/src/provider/antigravityAuthSupport.ts`
